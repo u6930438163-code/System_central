@@ -1,3 +1,4 @@
+import { connectedBridgeFixture } from './testFixtures.ts';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
@@ -11,8 +12,22 @@ import {
 import { createInitialMitekBridgeState } from './mitekBridgeEngine.ts';
 import { isDoubleVpnVerified, readVpnProof } from '../../scripts/network-runtime.mjs';
 
-test('initial Double VPN policy connects both WireGuard hops to Spaceship Mitek_1 in Fail-Closed mode', () => {
-  const vpn = createInitialDoubleVpnPolicy();
+test('initial state and restore fail closed without a host attestation', () => {
+  const state = createInitialMitekBridgeState();
+  assert.equal(evaluateDoubleVpnGate(state.doubleVpn).allowed, false);
+  assert.equal(state.doubleVpn.lastVerifiedAt, null);
+  assert.equal(state.doubleVpn.tunnelActive, false);
+  assert.equal(state.doubleVpn.killSwitchEngaged, true);
+  assert.equal(state.subagent.vmConnected, false);
+  for (const patch of [
+    { restoreDoubleVpn: true },
+    { hop1: { connected: true }, hop2: { connected: true } },
+    { restoreDoubleVpn: true, hop1: { connected: false } },
+  ]) assert.equal(applyDoubleVpnPatch(state, patch).ok, false);
+});
+
+test('attested Double VPN policy enables both WireGuard hops', () => {
+  const vpn = createInitialDoubleVpnPolicy(new Date().toISOString());
   assert.equal(evaluateDoubleVpnGate(vpn).allowed, true);
   assert.equal(vpn.enforceDoubleVpnOnly, true);
   assert.equal(vpn.tunnelActive, true);
@@ -24,7 +39,7 @@ test('initial Double VPN policy connects both WireGuard hops to Spaceship Mitek_
 });
 
 test('direct, single-vpn, duplicate endpoints, and single-hop disconnects trigger Fail-Closed Kill Switch, and restoreDoubleVpn repairs Mitek_1 link', () => {
-  const initial = createInitialMitekBridgeState();
+  const initial = connectedBridgeFixture();
   for (const patch of [
     { requestedMode: 'direct' as const },
     { requestedMode: 'single-vpn' as const },

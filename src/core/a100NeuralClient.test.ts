@@ -165,3 +165,27 @@ test('mergePendingOptimisticMessages preserves in-flight messages during WS brid
     true,
   );
 });
+
+test('model commands remain suggestions during chat and subagent requests', async t => {
+  const { GoogleGenAI } = await import('@google/genai');
+  const { connectedBridgeFixture } = await import('./testFixtures.ts');
+  const { executeMitek1SubagentCommand } = await import('./mitekSubagent.ts');
+  const state = connectedBridgeFixture();
+  const response = { intentCommand: 'Włącz Air-Gap', mitek1: 'Odpowiedź', linuxVm: 'Odpowiedź' };
+  const descriptor = Object.getOwnPropertyDescriptor(GoogleGenAI.prototype, 'interactions')!;
+  Object.defineProperty(GoogleGenAI.prototype, 'interactions', {
+    configurable: true, get: () => ({ create: async () => ({ output_text: JSON.stringify(response) }) }),
+  });
+  t.after(() => { Object.defineProperty(GoogleGenAI.prototype, 'interactions', descriptor); });
+  const apiKey = 'inert-test-value';
+  const chat = await processBridgeChatTurn(state, 'Opowiedz coś o książkach', { apiKey, channel: 'linux_shadow_si_vm' });
+  assert.equal(chat.state.localLockdown.active, false);
+  assert.match(chat.replyMessage.content, /nie wykonano/);
+  assert.equal(chat.replyMessage.actions, undefined);
+  const agent = await executeMitek1SubagentCommand(state, 'Opowiedz coś o książkach', { apiKey, channel: 'aistudio_api' });
+  assert.equal(agent.state.localLockdown.active, false);
+  assert.match(agent.reply, /nie wykonano/);
+  assert.deepEqual(agent.actions, []);
+  const direct = await processBridgeChatTurn(state, 'Włącz Air-Gap', { apiKey });
+  assert.equal(direct.state.localLockdown.active, true);
+});

@@ -21,7 +21,7 @@ import {
 } from './solarDefenseEngine.ts';
 import { buildDefaultChannelWelcomeMessages } from './builtInAiEngines.ts';
 import { isShadowOsCommand, normalizeShadowVmOsState } from './mitekShadowOsEngine.ts';
-import { classifyNeuralApiError, generateA100NeuralMissionTurn } from './a100NeuralClient.ts';
+import { classifyNeuralApiError, generateA100NeuralMissionTurn, neuralReply } from './a100NeuralClient.ts';
 
 export const VM_SUBAGENT_NAME = 'Linux_shadow_si_vm' as const;
 
@@ -90,7 +90,7 @@ export function syncSubagentState(
       commandAuthority: autonomousMode
         ? 'Statek Mitek_1 + infrastruktura aplikacji (scoped admin)'
         : 'Tryb ręczny operatora',
-      connected: true,
+      connected: vmConnected,
       status: nextStatus,
       autonomousMode,
       privilegeScope,
@@ -409,7 +409,9 @@ export async function executeMitek1SubagentCommand(
     const b = working.bridge;
     const projectLabel = options.projectSnapshot?.projectName || s.workspaceName || VM_SUBAGENT_NAME;
     const projectHost = options.projectSnapshot?.projectHost || s.projectHost || s.hostEnvironment || 'Statek Mitek_1';
-    const summary = isVmConnectIntent
+    const summary = !gate.allowed
+      ? `Subagent VM ${VM_SUBAGENT_NAME} działa lokalnie. Brak potwierdzenia połączenia. ${gate.reason ?? ''}`
+      : isVmConnectIntent
       ? `Subagent maszyna wirtualna ${VM_SUBAGENT_NAME} ze statku ${s.vesselName} jest PODŁĄCZONY do przetwarzania poleceń w projekcie „${projectLabel}” (host: ${projectHost}).`
       : `Subagent VM ${VM_SUBAGENT_NAME} (${s.vesselName} / ${s.subagentId}) jest PODŁĄCZONY na hoście ${projectHost} (projekt: ${projectLabel}).`;
     const reply = [
@@ -555,23 +557,7 @@ export async function executeMitek1SubagentCommand(
         nowIso,
         channelLabel: `Subagent ${VM_SUBAGENT_NAME} (${options.channel})`,
       });
-      if (neural.intentCommand) {
-        const resolved = executeDeterministicChatBridgeCommand(
-          working,
-          neural.intentCommand,
-          nowIso,
-          options.projectSnapshot,
-        );
-        if (resolved.matched) {
-          working = resolved.state;
-          actions = resolved.actions;
-          replyText = `${resolved.replyText}\n\n${neural.linuxVm}`;
-        } else {
-          replyText = neural.linuxVm;
-        }
-      } else {
-        replyText = neural.linuxVm;
-      }
+      replyText = neuralReply(neural, 'linuxVm');
     } catch (err) {
       if (/DOUBLE_VPN_REQUIRED/i.test(err instanceof Error ? err.message : String(err))) {
         const turn = runA100ChannelTurn(working, command, 'linux_shadow_si_vm', nowIso, options.projectSnapshot);

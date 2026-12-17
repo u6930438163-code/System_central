@@ -7,12 +7,23 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
 die(){ printf '%s\n' "$*" >&2; exit 1; }
 [[ $EUID -eq 0 ]] || die 'Run launcher as root; application runs without capabilities.'
 [[ $# -ge 5 ]] || die 'Usage: run-double-vpn.sh APP_USER OUTER_WG_CONF INNER_WG_CONF OUTER_CIDR INNER_CIDR [DNS_IPV4]'
-for cmd in ip wg nft setpriv flock; do command -v "$cmd" >/dev/null || die "Missing $cmd"; done
-[[ ${PORT:-3000} =~ ^[0-9]{1,5}$ ]] || die "Invalid PORT."
+for cmd in ip wg nft setpriv flock node; do command -v "$cmd" >/dev/null || die "Missing $cmd"; done
+[[ ${PORT:-3000} =~ ^[1-9][0-9]{0,4}$ && ${PORT:-3000} -le 65535 ]] || die "Invalid PORT."
+valid_ipv4(){
+ local octet
+ [[ $1 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+ for octet in ${1//./ }; do
+  [[ $octet =~ ^(0|[1-9][0-9]{0,2})$ && $octet -le 255 ]] || return 1
+ done
+}
 user=$1; outer=$2; inner=$3; outer_addr=$4; inner_addr=$5; dns=${6:-}
+[[ "$user" =~ ^[a-z_][a-z0-9_-]*$ ]] && id -u "$user" >/dev/null 2>&1 || die 'Invalid application user.'
 [[ "$(id -u "$user")" != 0 ]] || die 'APP_USER must not be root.'
+valid_ipv4 "${SHADOW_VPN_EXIT_IP:-}" && [[ $SHADOW_VPN_EXIT_IP != 127.* && $SHADOW_VPN_EXIT_IP != 0.* ]] || die 'Set a dedicated IPv4 SHADOW_VPN_EXIT_IP.'
+[[ -z ${SHADOW_PREVIEW_ORIGIN:-} && -z ${SHADOW_PREVIEW_PROXY_IP:-} ]] || die 'Do not combine VPN with preview ingress.'
 [[ -n ${SHADOW_ADMIN_TOKEN:-} && ${#SHADOW_ADMIN_TOKEN} -ge 32 ]] || die 'Set a random SHADOW_ADMIN_TOKEN (at least 32 characters).'
-[[ -n ${VAULT_MASTER_KEY:-} && ${#VAULT_MASTER_KEY} -ge 32 ]] || die 'Set a durable random VAULT_MASTER_KEY.'
+# The server does not use a GitHub token, vault or webhook keys.
+unset VAULT_MASTER_KEY GITHUB_TOKEN GH_TOKEN GITHUB_WEBHOOK_SECRET HYPERSPACE_WEBHOOK_TOKEN OPENAI_API_KEY
 for file in "$outer" "$inner"; do
  [[ -f "$file" && ! -L "$file" && "$(stat -c %u "$file")" = 0 && "$(stat -c %a "$file")" =~ ^[46]00$ ]] || die 'WireGuard configurations must be root-owned 0400/0600 regular files.'
  [[ $(grep -c '^\[Peer\]' "$file") = 1 ]] || die 'Exactly one peer per WireGuard interface is required.'
@@ -20,13 +31,18 @@ for file in "$outer" "$inner"; do
 done
 endpoint(){ awk -F= '/^[[:space:]]*Endpoint[[:space:]]*=/{gsub(/[[:space:]]/,"",$2); print $2}' "$1"; }
 outer_ep=$(endpoint "$outer"); inner_ep=$(endpoint "$inner")
-valid_ep(){ [[ $1 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]{1,5}$ ]]; }
+valid_ep(){
+ local port=${1##*:}
+ [[ $1 == *:* && $port =~ ^[1-9][0-9]{0,4}$ && $port -le 65535 ]] && valid_ipv4 "${1%:*}"
+}
 valid_ep "$outer_ep" && valid_ep "$inner_ep" && [[ ${outer_ep%:*} != "${inner_ep%:*}" ]] || die 'Two distinct numeric IPv4 endpoints required (no DNS bootstrap leaks).'
 inner_ip=${inner_ep%:*}; inner_port=${inner_ep##*:}
 [[ "$inner_port" -gt 0 && "$inner_port" -le 65535 ]] || die 'Invalid inner UDP port.'
-[[ -z "$dns" || "$dns" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || die 'DNS must be numeric IPv4.'
+[[ -z "$dns" ]] || valid_ipv4 "$dns" || die 'DNS must be numeric IPv4.'
 ns=shadow-double-vpn; dir=/run/shadow-double-vpn
 project=$(cd "$(dirname "$0")/.." && pwd)
+[[ -f "$project/dist/index.html" ]] || die 'Build the UI as the application user before starting the launcher.'
+[[ ! -e "/etc/netns/$ns" && ! -L "/etc/netns/$ns" ]] || die 'Existing namespace configuration must be reviewed before startup.'
 install -d -o root -g root -m 0755 "$dir"
 exec 9>"$dir/launcher.lock"; flock -n 9 || die 'Launcher already running.'
 rm -f "$dir/status.json" "$dir/status.tmp"
@@ -65,7 +81,7 @@ table inet shadow_vpn {
  chain input { type filter hook input priority filter; policy drop;
   iifname "lo" accept
   iifname "shadowwg1" ip saddr $inner_ip udp sport $inner_port ct state established accept
-  iifname @verified_exit ip protocol tcp tcp dport ${PORT:-3000} accept
+  iifname @verified_exit ip saddr $SHADOW_VPN_EXIT_IP tcp dport ${PORT:-3000} accept
   iifname @verified_exit meta nfproto ipv4 ct state established,related accept
  }
  chain output { type filter hook output priority filter; policy drop;
@@ -85,9 +101,10 @@ ip -n "$ns" route replace default dev shadowwg2
 # Never inherit the host resolver or proxy. DNS is routed inside the exit tunnel.
 install -d -m 0755 "/etc/netns/$ns"
 printf '%s\n' "${dns:+nameserver $dns}" >/etc/netns/"$ns"/resolv.conf
+chmod 0644 "/etc/netns/$ns/resolv.conf"
 unset HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy NODE_OPTIONS NODE_PATH SSLKEYLOGFILE
 namespace=$(ip netns exec "$ns" readlink /proc/self/ns/net)
-handshake(){ local ts; ts=$(ip netns exec "$ns" wg show "$1" latest-handshakes | awk 'NR==1 {print $2}'); [[ "$ts" =~ ^[0-9]+$ && "$ts" -gt 0 && $(( $(date +%s) - ts )) -lt 180 ]]; }
+handshake(){ local ts now; ts=$(ip netns exec "$ns" wg show "$1" latest-handshakes | awk 'NR==1 {print $2}'); now=$(date +%s); [[ "$ts" =~ ^[0-9]+$ && "$ts" -gt 0 && "$ts" -le "$now" && $(( now - ts )) -lt 180 ]]; }
 monitor_proof(){
  while true; do
   h1=false; h2=false; fw=false
@@ -113,5 +130,5 @@ for i in {1..20}; do [[ -s "$dir/status.json" ]] && break; sleep 0.1; done
 [[ -s "$dir/status.json" ]] || die "No host attestation."
 cd "$project"
 # Keep the application's virtual root tools, but never allow them to change host routes or the firewall.
-ip netns exec "$ns" setpriv --reuid="$(id -u "$user")" --regid="$(id -g "$user")" --init-groups --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs env HOME="$(getent passwd "$user" | cut -d: -f6)" HOST=0.0.0.0 npm start &
+ip netns exec "$ns" setpriv --reuid="$(id -u "$user")" --regid="$(id -g "$user")" --clear-groups --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs env HOME="$(getent passwd "$user" | cut -d: -f6)" SHADOW_REQUIRE_DOUBLE_VPN=1 NODE_ENV=production node --import tsx server.ts 9>&- &
 child=$!; wait "$child"

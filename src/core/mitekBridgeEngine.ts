@@ -12,6 +12,7 @@ import type {
 } from '../types/mitekBridge.ts';
 import {
   applyDoubleVpnPatch,
+  UNVERIFIED,
   createInitialDoubleVpnPolicy,
   evaluateDoubleVpnGate,
 } from './doubleVpnGuard.ts';
@@ -126,10 +127,10 @@ export function createInitialMitekSubagentState(
   };
 }
 
-export function createInitialMitekBridgeState(nowIso = new Date().toISOString()): MitekBridgeState {
-  const doubleVpn = createInitialDoubleVpnPolicy(nowIso);
+export function createInitialMitekBridgeState(nowIso = new Date().toISOString(), verifiedAt: string | null = null): MitekBridgeState {
+  const doubleVpn = createInitialDoubleVpnPolicy(verifiedAt);
   const tunnelLatency = doubleVpn.hop1.latencyMs + doubleVpn.hop2.latencyMs;
-  const telemetry = computeLinkTelemetry('symmetric', 85, true, true, tunnelLatency);
+  const telemetry = computeLinkTelemetry('symmetric', 85, true, doubleVpn.tunnelActive, tunnelLatency);
   const handshakeId = `M1-M1-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
 
   const welcomeMessages: BridgeChatMessage[] = [
@@ -186,7 +187,7 @@ export function createInitialMitekBridgeState(nowIso = new Date().toISOString())
       sourceShipLabel: 'Statek Mitek_1 (Nadajnik TX)',
       targetShipId: 'Mitek_1',
       targetShipLabel: 'Statek Mitek_1 (Odbiornik RX)',
-      status: 'connected',
+      status: doubleVpn.tunnelActive ? 'connected' : 'blocked',
       channelMode: 'symmetric',
       powerPct: 85,
       frequencyMhz: 4820.5,
@@ -194,10 +195,10 @@ export function createInitialMitekBridgeState(nowIso = new Date().toISOString())
       throughputMbps: telemetry.throughputMbps,
       integrityPct: telemetry.integrityPct,
       shieldActive: true,
-      handshakeId,
-      lastConnectedAt: nowIso,
-      lastHandshakeAt: nowIso,
-      lastBlockReason: null,
+      handshakeId: doubleVpn.tunnelActive ? handshakeId : null,
+      lastConnectedAt: doubleVpn.tunnelActive ? nowIso : null,
+      lastHandshakeAt: doubleVpn.tunnelActive ? nowIso : null,
+      lastBlockReason: doubleVpn.blockReason,
     },
     doubleVpn,
     localLockdown: {
@@ -205,7 +206,12 @@ export function createInitialMitekBridgeState(nowIso = new Date().toISOString())
       reason: null,
       updatedAt: nowIso,
     },
-    subagent: createInitialMitekSubagentState(nowIso),
+    subagent: {
+      ...createInitialMitekSubagentState(nowIso),
+      vmConnected: doubleVpn.tunnelActive,
+      connected: doubleVpn.tunnelActive,
+      status: doubleVpn.tunnelActive ? 'CONNECTED_AND_ACTIVE' : 'BLOCKED_VPN',
+    },
     solarDefense: createInitialSolarDefensePlan(nowIso),
     vmOs: createInitialShadowVmOsState(nowIso),
     activeChatChannel: 'all',
@@ -217,8 +223,8 @@ export function createInitialMitekBridgeState(nowIso = new Date().toISOString())
         ts: nowIso,
         source: 'ui',
         action: 'deploy_mitek1_bridge',
-        summary: `Uruchomiono system MitekOS ShadowVM na Statku Mitek_1 i zestawiono szyfrowany mostek (${handshakeId}).`,
-        status: 'ok',
+        summary: doubleVpn.tunnelActive ? 'Uruchomiono mostek z potwierdzonym Double VPN.' : UNVERIFIED,
+        status: doubleVpn.tunnelActive ? 'ok' : 'blocked',
       },
     ],
   };
@@ -535,7 +541,6 @@ export function setBridgeAirGap(
         hop2: { ...state.doubleVpn.hop2, connected: false },
         tunnelActive: false,
         killSwitchEngaged: true,
-        lastVerifiedAt: nowIso,
       },
       bridge: {
         ...state.bridge,
@@ -575,7 +580,9 @@ export function setBridgeAirGap(
       updatedAt: nowIso,
     },
   });
-  const summary = 'Wyłączono tryb Air-Gap i przywrócono szyfrowany tunel Double VPN (2/2) ze statkiem Mitek_1.';
+  const summary = baseState.doubleVpn.tunnelActive
+    ? 'Wyłączono tryb Air-Gap i przywrócono tunel Double VPN.'
+    : 'Wyłączono tryb Air-Gap. ' + UNVERIFIED;
   return {
     summary,
     state: {
@@ -831,6 +838,9 @@ function executeSingleDeterministicCommand(
 
   // 1. Explicit Full Unlock / Restore Everything
   if (UNLOCK_ALL_CMD_RE.test(lower)) {
+    if (!working.doubleVpn.lastVerifiedAt) {
+      return { matched: true, state: working, actions: [{ id: 'act-unlock-vpn', action: 'restore_double_vpn', status: 'blocked', summary: UNVERIFIED }], replyText: UNVERIFIED };
+    }
     const steps: string[] = [];
     if (working.localLockdown.active) {
       const air = setBridgeAirGap(working, false, { source: 'chat', nowIso });
@@ -951,10 +961,11 @@ function executeSingleDeterministicCommand(
 
   if (/(?:napraw|przywróć|przywroc|odblokuj|zresetuj|restart)(?:cie)?\s+(?:podwójn\w*\s+|double\s*)?(?:vpn|tunel)/.test(lower)) {
     const res = applyBridgeSecurityVpnPatch(working, { restoreDoubleVpn: true }, { source: 'chat', nowIso });
-    if (res.ok) {
-      working = res.state;
-      actions.push({ id: 'act-vpn-repair', action: 'restore_double_vpn', status: 'ok', summary: res.summary });
+    if (!res.ok) {
+      return { matched: true, state: working, actions: [{ id: 'act-vpn-repair', action: 'restore_double_vpn', status: 'blocked', summary: res.error }], replyText: res.error };
     }
+    working = res.state;
+    actions.push({ id: 'act-vpn-repair', action: 'restore_double_vpn', status: 'ok', summary: res.summary });
   }
 
   // 5. Autonomy Cycle On-Demand Execution

@@ -151,7 +151,7 @@ export default function App() {
         <p className="text-sm text-slate-300">
           {isClaimFlow
             ? `Dostęp do systemu operacyjnego MitekOS ShadowVM na Statku Mitek_1 wymaga utworzenia hasła głównego (min. ${minPasscodeLen} znaków) dla operatora Mateusz Mitek.`
-            : 'Połączenie z MitekOS ShadowVM (Statek Mitek_1) jest chronione blokadą antypodsłuchową 1:1 oraz tunelem Double VPN. Wprowadź hasło operatora lub SHADOW_ADMIN_TOKEN.'}
+            : 'Wprowadź hasło operatora lub SHADOW_ADMIN_TOKEN. Po zalogowaniu sprawdź stan obu tuneli w panelu Double VPN.'}
         </p>
         <label className="block space-y-1 text-xs text-slate-300">
           <span>{isClaimFlow ? `Nowe hasło operatora (min. ${minPasscodeLen} znaków)` : 'Hasło / Token administratora'}</span>

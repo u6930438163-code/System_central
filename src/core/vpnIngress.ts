@@ -1,7 +1,7 @@
 import { isIP, SocketAddress } from 'node:net';
 import type { IncomingMessage } from 'node:http';
 
-function normalize(address: string | undefined): string | null {
+export function normalizeIp(address: string | undefined): string | null {
   if (!address || address.includes('%')) return null;
   const family = isIP(address);
   if (!family) return null;
@@ -9,13 +9,20 @@ function normalize(address: string | undefined): string | null {
   return ip.replace(/^::ffff:/, '');
 }
 
+export function hasForwardingHeaders(req: Pick<IncomingMessage, 'headers'>): boolean {
+  return Object.keys(req.headers).some(key =>
+    key === 'forwarded' || key === 'x-real-ip' || key.startsWith('x-forwarded-'));
+}
+
+export function isValidExit(exit: string | undefined): boolean {
+  const expected = normalizeIp(exit?.trim());
+  return expected !== null && !/^(?:127\.|0\.|::1$|::$)/.test(expected);
+}
+
 // Only for a direct, dedicated VPN exit. A proxy needs a separate trusted ingress.
 export function createVpnIngress(exit: string | undefined, hasAdminToken: boolean) {
-  const expected = normalize(exit?.trim());
-  const configured = hasAdminToken && expected !== null &&
-    !/^(?:127\.|0\.|::1$|::$)/.test(expected);
+  const expected = normalizeIp(exit?.trim());
+  const configured = hasAdminToken && isValidExit(exit);
   return (req: Pick<IncomingMessage, 'headers'> & { socket: { remoteAddress?: string } }) =>
-    configured && normalize(req.socket.remoteAddress) === expected &&
-    !Object.keys(req.headers).some(key =>
-      key === 'forwarded' || key === 'x-real-ip' || key.startsWith('x-forwarded-'));
+    configured && normalizeIp(req.socket.remoteAddress) === expected && !hasForwardingHeaders(req);
 }

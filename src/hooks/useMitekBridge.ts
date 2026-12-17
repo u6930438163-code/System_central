@@ -141,15 +141,22 @@ export function useMitekBridge() {
     };
 
     ws.onclose = (event) => {
-      if (wsRef.current === ws) {
-        wsRef.current = null;
-      }
-      if (!mountedRef.current) return;
+      if (wsRef.current !== ws || !mountedRef.current) return;
+      wsRef.current = null;
       setWsConnected(false);
 
       if (event.code === 4403 || event.code === 4404) {
-        setOperatorShieldSession(null);
-        window.dispatchEvent(new Event('shadow:authentication-required'));
+        // Rotation can close the old socket before its HTTP response arrives.
+        reconnectTimerRef.current = window.setTimeout(() => {
+          if (!mountedRef.current || wsRef.current) return;
+          const current = getOperatorShieldSession();
+          if (current && current.sessionId !== session.sessionId) {
+            void connectWebSocket();
+            return;
+          }
+          setOperatorShieldSession(null);
+          window.dispatchEvent(new Event('shadow:authentication-required'));
+        }, 500);
         return;
       }
 

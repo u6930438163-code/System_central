@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 // Local MCP server for AI Studio / Codex CLI. No network listener, token export, or cloud relay.
-import { createInterface } from 'node:readline';
+import { once } from 'node:events';
+import { readPrivateFile } from '../src/core/privateRuntimeStore.ts';
+import { readVerifiedVpnProof } from './network-runtime.mjs';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
-import { readFile, stat } from 'node:fs/promises';
+import { lstat } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import os from 'node:os';
@@ -41,7 +43,7 @@ const tools = [
     name: 'linux_shadow_si_vm_execute',
     description: 'Execute an AI Studio project, VM, or bridge command via the Linux_shadow_si_vm virtual machine subagent from Spaceship Mitek_1.',
     inputSchema: executeSchema,
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   },
   {
     name: 'mitek1_subagent_status',
@@ -53,7 +55,7 @@ const tools = [
     name: 'mitek1_subagent_execute',
     description: 'Execute a project or bridge command via the Spaceship Mitek_1 (Statek Mitek_1) / Linux_shadow_si_vm AI Studio subagent.',
     inputSchema: executeSchema,
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   },
   {
     name: 'project_status',
@@ -84,17 +86,16 @@ const buildSafeChildEnv = (extra = {}) => {
 
 async function readSafeJsonCandidate(relativePaths, maxBytes = 8 * 1024 * 1024) {
   for (const relPath of relativePaths) {
-    const absMirror = path.join(runtimeMirrorRoot, relPath);
-    const absWorkspace = path.join(root, relPath);
-    for (const candidate of [absMirror, absWorkspace]) {
-      try {
-        const metadata = await stat(candidate);
-        if (!metadata.isFile() || metadata.size <= 0 || metadata.size > maxBytes) continue;
-        const parsed = JSON.parse(await readFile(candidate, 'utf8'));
-        return { parsed, mtimeMs: metadata.mtimeMs, mtimeIso: metadata.mtime.toISOString(), sourcePath: candidate };
-      } catch {
-        // try next candidate
+    const candidate = path.join(runtimeMirrorRoot, relPath);
+    try {
+      const metadata = await lstat(candidate);
+      if (!metadata.isFile() || metadata.size <= 0 || metadata.size > maxBytes || (metadata.mode & 0o077)) continue;
+      const parsed = JSON.parse(readPrivateFile(candidate, maxBytes));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return { parsed, mtimeIso: metadata.mtime.toISOString() };
       }
+    } catch {
+      // Only a private snapshot belonging to this user is eligible.
     }
   }
   return null;
@@ -161,8 +162,15 @@ async function runSubagentCli(command) {
       }
     });
 
+    child.stdin.on('error', () => child.kill());
     child.stdin.end(JSON.stringify({ command }));
   });
+}
+
+function verifiedSnapshot(state) {
+  return state?.doubleVpn?.tunnelActive === true && state.doubleVpn.killSwitchEngaged === false &&
+    state.doubleVpn.requestedMode === 'double-vpn' && state.localLockdown?.active === false &&
+    Boolean(readVerifiedVpnProof());
 }
 
 async function getMitek1SubagentStatus() {
@@ -179,6 +187,7 @@ async function getMitek1SubagentStatus() {
   const manifest = manifestSnap?.parsed ?? {};
   const state = stateSnap?.parsed ?? {};
   const sub = state?.subagent ?? manifest ?? {};
+  const vpnActive = verifiedSnapshot(state);
   return {
     source: 'mitek1_aistudio_subagent',
     subagentId: safeString(sub.subagentId) || 'mitek-1-subagent',
@@ -187,16 +196,16 @@ async function getMitek1SubagentStatus() {
     projectHost: safeString(sub.projectHost) || safeString(manifest.projectHost) || safeString(sub.hostEnvironment) || 'Statek Mitek_1',
     aiVmProfile: safeString(sub.aiVmProfile) || 'Linux_shadow_si_vm',
     vmSubagentName: safeString(sub.vmSubagentName) || 'Linux_shadow_si_vm',
-    vmConnected: safeBoolean(sub.vmConnected) ?? true,
+    vmConnected: vpnActive && sub.vmConnected === true,
     projectName: safeString(manifest.projectName) || safeString(sub.workspaceName) || 'Linux_shadow_si_vm',
-    autonomousMode: safeBoolean(sub.autonomousMode) ?? true,
+    autonomousMode: safeBoolean(sub.autonomousMode) ?? false,
     privilegeScope: safeString(sub.privilegeScope) || 'scoped_bridge_admin',
     commandAuthority: safeString(sub.commandAuthority) || 'Statek Mitek_1 + infrastruktura aplikacji (scoped admin)',
-    connected: safeBoolean(sub.connected) ?? true,
-    status: safeString(sub.status) || 'CONNECTED_AND_ACTIVE',
+    connected: vpnActive && sub.connected === true,
+    status: state.localLockdown?.active ? 'PAUSED_LOCKDOWN' : vpnActive ? safeString(sub.status) : 'BLOCKED_VPN',
     localLockdownActive: safeBoolean(state?.localLockdown?.active) ?? false,
-    doubleVpnActive: safeBoolean(state?.doubleVpn?.tunnelActive) ?? true,
-    bridgeStatus: safeString(state?.bridge?.status) || 'connected',
+    doubleVpnActive: vpnActive,
+    bridgeStatus: vpnActive ? safeString(state?.bridge?.status) : 'blocked',
     workspaceName: safeString(sub.workspaceName) || 'Linux_shadow_si_vm',
     processedCommandsCount: safeNumber(sub.processedCommandsCount) ?? 0,
     lastCommandAt: safeString(sub.lastCommandAt),
@@ -242,17 +251,18 @@ async function invoke(name, args) {
       return { source: 'local_snapshot', available: false, vessel: 'Statek Mitek_1' };
     }
     const state = snap.parsed;
+    const vpnActive = verifiedSnapshot(state);
     return {
       source: 'local_snapshot',
       available: true,
       snapshotAt: snap.mtimeIso,
       vessel: 'Statek Mitek_1',
-      bridgeStatus: safeString(state?.bridge?.status),
+      bridgeStatus: vpnActive ? safeString(state?.bridge?.status) : 'blocked',
       channelMode: safeString(state?.bridge?.channelMode),
       powerPct: safeNumber(state?.bridge?.powerPct),
       frequencyMhz: safeNumber(state?.bridge?.frequencyMhz),
-      doubleVpnActive: safeBoolean(state?.doubleVpn?.tunnelActive),
-      subagentConnected: safeBoolean(state?.subagent?.connected) ?? true,
+      doubleVpnActive: vpnActive,
+      subagentConnected: vpnActive && state.subagent?.connected === true,
       solarDefenseActive: safeBoolean(state?.solarDefense?.active),
       solarUnitsCount: Array.isArray(state?.solarDefense?.units) ? state.solarDefense.units.length : 0,
       syncRevision: safeNumber(state?.syncRevision),
@@ -323,10 +333,32 @@ if (process.argv[2] === '--register' || process.argv[2] === '--register-vm') {
   const targetName = process.argv[2] === '--register-vm' ? 'linux_shadow_si_vm' : 'mitek1_aistudio_subagent';
   register(targetName).catch(() => { console.error('Registration failed: verify Codex installation, ChatGPT login and whether the MCP name already exists.'); process.exitCode = 1; });
 } else {
-  const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
-  let queue = Promise.resolve();
-  input.on('line', line => {
-    queue = queue.then(() => line.length > 1024 * 1024 ? error(null, -32600, 'Request too large') : handle(line)).catch(() => error(null, -32603, 'Internal error'));
-  });
-  input.on('close', () => { void queue; });
+  // Bound memory before a newline arrives. Wait for each command and its output.
+  const buffer = Buffer.alloc(1024 * 1024);
+  let length = 0;
+  let tooLarge = false;
+  async function finishLine() {
+    try {
+      if (tooLarge) error(null, -32600, 'Request too large');
+      else await handle(buffer.toString('utf8', 0, length));
+    } catch {
+      error(null, -32603, 'Internal error');
+    }
+    length = 0;
+    tooLarge = false;
+    if (process.stdout.writableNeedDrain) await once(process.stdout, 'drain');
+  }
+  for await (const chunk of process.stdin) {
+    let start = 0;
+    while (start < chunk.length) {
+      const stop = chunk.indexOf(10, start);
+      const end = stop === -1 ? chunk.length : stop;
+      if (length + end - start > buffer.length) tooLarge = true;
+      if (!tooLarge) length += chunk.copy(buffer, length, start, end);
+      if (stop === -1) break;
+      await finishLine();
+      start = end + 1;
+    }
+  }
+  if (length || tooLarge) await finishLine();
 }

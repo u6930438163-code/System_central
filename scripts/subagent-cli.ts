@@ -1,3 +1,4 @@
+import { enforceRuntimeVpn } from '../src/core/runtimeVpn.ts';
 import { installNetworkGuard } from './network-runtime.mjs';
 installNetworkGuard();
 import fs from 'node:fs';
@@ -110,13 +111,14 @@ async function main(): Promise<void> {
     // treat stdin as plain command text
   }
 
-  const state = loadBridgeState();
+  const state = enforceRuntimeVpn(loadBridgeState());
   const initialHost = state.subagent.projectHost ?? state.subagent.hostEnvironment ?? 'Statek Mitek_1';
   const projectSnapshot = collectAiStudioProjectSnapshot(WORKSPACE_ROOT, 'Linux_shadow_si_vm', initialHost);
   const result = await executeMitek1SubagentCommand(state, command, {
     channel: 'cli',
     projectSnapshot,
   });
+  result.state = enforceRuntimeVpn(result.state);
   persistBridgeState(result.state, projectSnapshot);
   const activeHost = result.state.subagent.projectHost ?? result.state.subagent.hostEnvironment ?? 'Statek Mitek_1';
 

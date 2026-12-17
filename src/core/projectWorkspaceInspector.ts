@@ -22,6 +22,9 @@ function isSafeVisibleEntryName(name: string): boolean {
   if (
     lower.includes('secret') ||
     lower.includes('shadow-admin-auth') ||
+    lower.includes('mitek-bridge-state') ||
+    lower.endsWith('.conf') ||
+    lower.startsWith('screenshot') ||
     lower.endsWith('.pem') ||
     lower.endsWith('.key') ||
     lower.endsWith('.p12') ||
@@ -47,7 +50,7 @@ function readConfinedJson(baseDir: string, relativePath: string): Record<string,
   if (!target) return null;
   try {
     const stat = fs.lstatSync(target);
-    if (!stat.isFile() || stat.isSymbolicLink() || stat.size <= 0 || stat.size > MAX_MANIFEST_BYTES) {
+    if (!stat.isFile() || stat.nlink !== 1 || fs.realpathSync(target) !== target || stat.size <= 0 || stat.size > MAX_MANIFEST_BYTES) {
       return null;
     }
     const parsed = JSON.parse(fs.readFileSync(target, 'utf8'));
@@ -64,7 +67,7 @@ function listConfinedEntries(baseDir: string, relativeDir: string): string[] {
   if (!targetDir) return [];
   try {
     const stat = fs.lstatSync(targetDir);
-    if (!stat.isDirectory() || stat.isSymbolicLink()) return [];
+    if (!stat.isDirectory() || fs.realpathSync(targetDir) !== targetDir) return [];
     const entries = fs.readdirSync(targetDir, { withFileTypes: true });
     const result: string[] = [];
     for (const entry of entries) {

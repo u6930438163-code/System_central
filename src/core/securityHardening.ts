@@ -10,7 +10,7 @@ export interface RateLimitBucketConfig {
 export const ADMIN_PASSCODE_MIN_LENGTH = 12;
 
 export interface AdminPasscodeRecord {
-  version: 1;
+  version: 1 | 2;
   salt: string;
   hash: string;
   createdAt: string;
@@ -19,9 +19,9 @@ export interface AdminPasscodeRecord {
 
 export function hashAdminPasscode(passcode: string, nowIso = new Date().toISOString()): AdminPasscodeRecord {
   const salt = crypto.randomBytes(16).toString('hex');
-  const hash = crypto.scryptSync(passcode, salt, 64, { N: 16384, r: 8, p: 1 }).toString('hex');
+  const hash = crypto.scryptSync(passcode, salt, 64, { N: 16384, r: 8, p: 5 }).toString('hex');
   return {
-    version: 1,
+    version: 2,
     salt,
     hash,
     createdAt: nowIso,
@@ -30,12 +30,12 @@ export function hashAdminPasscode(passcode: string, nowIso = new Date().toISOStr
 }
 
 export function verifyAdminPasscode(candidate: string, record: AdminPasscodeRecord | null | undefined): boolean {
-  if (!record || typeof candidate !== 'string' || !candidate) return false;
+  if (!record || ![1, 2].includes(record.version) || typeof candidate !== 'string' || !candidate || candidate.length > 256) return false;
   if (!/^[0-9a-f]{32}$/i.test(record.salt) || !/^[0-9a-f]{128}$/i.test(record.hash)) {
     return false;
   }
   try {
-    const derived = crypto.scryptSync(candidate, record.salt, 64, { N: 16384, r: 8, p: 1 });
+    const derived = crypto.scryptSync(candidate, record.salt, 64, { N: 16384, r: 8, p: record.version === 2 ? 5 : 1 });
     const expected = Buffer.from(record.hash, 'hex');
     return derived.length === expected.length && crypto.timingSafeEqual(derived, expected);
   } catch {
@@ -644,7 +644,7 @@ export class WebSocketMessageGuard {
   }
 }
 
-export const WS_MAX_PAYLOAD_BYTES = 256 * 1024; // 256 KiB anti-exhaustion limit
+export const WS_MAX_PAYLOAD_BYTES = 64 * 1024;
 export const WS_MAX_MESSAGES_PER_SEC = 45;
 
 export function createRuntimeSecurityTracker(startedAt = new Date().toISOString()) {
@@ -712,13 +712,13 @@ export function extractClientRateLimitKey(req: express.Request): string {
  */
 export function applyHardenedSecurityHeaders(
   res: express.Response,
-  options: { isApi?: boolean; isHttps?: boolean; isProd?: boolean } = {}
+  options: { isApi?: boolean; isHttps?: boolean; isProd?: boolean; preview?: boolean } = {}
 ): void {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('X-DNS-Prefetch-Control', 'off');
   res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
-  res.setHeader('Cross-Origin-Resource-Policy', options.isApi ? 'same-origin' : 'cross-origin');
+  res.setHeader('Cross-Origin-Resource-Policy', options.isApi || !options.preview ? 'same-origin' : 'cross-origin');
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
   res.setHeader(
     'Permissions-Policy',
@@ -733,15 +733,17 @@ export function applyHardenedSecurityHeaders(
   if (options.isHttps) {
     res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   }
-  // Iframe-compatible CSP (intentionally omits frame-ancestors 'none' so embedded previews work cleanly)
+  const allowFrame = options.preview && !options.isApi;
+  if (!allowFrame) res.setHeader('X-Frame-Options', 'DENY');
   const scriptSrc = options.isProd
-    ? "script-src 'self' blob:"
+    ? "script-src 'self'"
     : "script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:";
   res.setHeader(
     'Content-Security-Policy',
     [
       "default-src 'self'",
-      "base-uri 'self'",
+      "base-uri 'none'",
+      allowFrame ? "frame-ancestors 'self' https://aistudio.google.com" : "frame-ancestors 'none'",
       "form-action 'self'",
       "object-src 'none'",
       scriptSrc,
@@ -749,7 +751,7 @@ export function applyHardenedSecurityHeaders(
       "font-src 'self' data:",
       "img-src 'self' data: blob:",
       "media-src 'self' data: blob:",
-      "connect-src 'self' ws: wss:",
+      "connect-src 'self'",
       "worker-src 'self' blob:",
     ].join('; ')
   );
@@ -924,5 +926,20 @@ export class HardwareAntiReplayVerifier {
 export function isValidWebSocketClientFrame(value: unknown): value is { type: string; [k: string]: unknown } {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const rec = value as Record<string, unknown>;
-  return typeof rec.type === 'string' && rec.type.length > 0 && rec.type.length <= 64;
+  const keys = Object.keys(rec);
+  switch (rec.type) {
+    case 'ping':
+      return keys.length === 2 && Number.isSafeInteger(rec.t0) && Number(rec.t0) >= 0;
+    case 'bridge:ping':
+    case 'bridge:disconnect':
+      return keys.length === 1;
+    case 'bridge:connect':
+      return keys.every(k => ['type', 'channelMode', 'powerPct', 'frequencyMhz'].includes(k)) &&
+        (rec.channelMode === undefined || rec.channelMode === 'symmetric' ||
+          rec.channelMode === 'quantum_tx_rx' || rec.channelMode === 'diagnostic') &&
+        (rec.powerPct === undefined || (typeof rec.powerPct === 'number' && rec.powerPct >= 10 && rec.powerPct <= 100)) &&
+        (rec.frequencyMhz === undefined || (typeof rec.frequencyMhz === 'number' && rec.frequencyMhz >= 2400 && rec.frequencyMhz <= 9600));
+    default:
+      return false;
+  }
 }

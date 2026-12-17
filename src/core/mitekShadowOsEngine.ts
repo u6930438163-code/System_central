@@ -751,13 +751,10 @@ export function executeDeterministicShadowOsCommand(
 
   // 3. Anti-eavesdrop & max security audit
   if (SECURITY_AUDIT_RE.test(cmd)) {
-    const summary = 'Przeprowadzono audyt maksymalnej ochrony antypodsłuchowej MitekOS ShadowVM na Statku Mitek_1.';
+    const summary = 'Stan zabezpieczeń aplikacji MitekOS ShadowVM.';
     const nextOs: ShadowVmOsState = {
       ...os,
-      antiEavesdropLevel: 'MAX_ZERO_WIRETAP',
-      soleOperatorLock: true,
-      zeroTelemetry: true,
-      filesystem: appendKernelLog(os.filesystem, 'audit: anti-eavesdrop max protection verified (ZERO_WIRETAP)', nowIso),
+      filesystem: appendKernelLog(os.filesystem, 'audit: application security status requested', nowIso),
       lastCommandExecuted: cmd,
       lastCommandOutput: summary,
       totalOsCommandsExecuted: os.totalOsCommandsExecuted + 1,
@@ -769,10 +766,10 @@ export function executeDeterministicShadowOsCommand(
     };
     const replyText = [
       `**${summary}**`,
-      `- **Blokada operatora 1:1**: wyłączna autoryzacja dla **Mateusz Mitek** (HMAC-SHA256 + odcisk sesji; tokeny wyłącznie w pamięci ulotnej + \`HttpOnly; Secure; SameSite=None\`).`,
-      `- **Podwójny tunel Double VPN**: **${working.doubleVpn.tunnelActive ? 'AKTYWNY 2/2 WireGuard' : 'KILL SWITCH AKTYWNY'}** (${working.doubleVpn.hop1.cipher}) — połączenia bezpośrednie i single-VPN odrzucane natychmiast.`,
-      `- **Szyfrowanie enklawy VM**: **${os.encryptionSuite}** · Zero telemetrii zewnętrznej · Odrzucanie podszywania i powtórzeń (anti-replay + anti-MITM).`,
-      `- **Hosting**: **${os.hostedOnVessel}** · Stary projekt: **${os.legacyProjectPurged ? 'USUNIĘTY' : 'AKTYWNY'}** · Możesz użyć polecenia *„Rotuj klucze sesji”* w dowolnej chwili.`,
+      '- Serwer podpisuje tokeny sesji operatora **Mateusz Mitek** za pomocą HMAC-SHA256. Ciasteczko odtwarzania sesji ma flagę HttpOnly.',
+      `- Double VPN jest **${working.doubleVpn.tunnelActive ? 'potwierdzony przez hosta' : 'zablokowany (Kill Switch)'}**. Air-Gap jest **${working.localLockdown.active ? 'włączony' : 'wyłączony'}**.`,
+      '- Historia rozmowy jest przechowywana na hoście. Jeżeli włączono zewnętrzny model, może otrzymywać treść i kontekst rozmowy.',
+      '- Ten raport nie wykrywa podsłuchu ani zmian na urządzeniu operatora. Polecenie „Rotuj klucze sesji” pozwala unieważnić stare tokeny.',
     ].join('\n');
     return {
       matched: true,

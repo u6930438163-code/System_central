@@ -9,6 +9,17 @@ export default defineConfig(() => {
     plugins: [
       react(),
       tailwindcss(),
+      // Vite 8 still starts its client transport in middleware mode with ws disabled.
+      // Keep the CSS helpers but never send its dev token to a separate local port.
+      {
+        name: 'disable-unused-vite-transport',
+        apply: 'serve',
+        enforce: 'post',
+        transform(code, id) {
+          if (this.environment.config.server.ws !== false || !id.endsWith('/vite/dist/client/client.mjs')) return;
+          return code.replace('transport.connect(createHMRHandler(handleMessage));', '');
+        },
+      },
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.
@@ -51,19 +62,9 @@ export default defineConfig(() => {
     },
     server: {
       fs: { strict: true, deny: ['.env', '.env.*', '*.{crt,pem,key}', '**/.git/**', '**/data/**', '**/encrypted_vault/**', '**/shadow-admin-auth.json'] },
-      allowedHosts: [
-        'localhost',
-        '127.0.0.1',
-        '::1',
-        '.run.app',
-        '.usercontent.goog',
-        '.googleusercontent.com',
-        'aistudio.google.com',
-        ...((process.env.ALLOWED_HOSTS ?? '')
-          .split(',')
-          .map((host) => host.trim())
-          .filter(Boolean)),
-      ],
+      host: '127.0.0.1',
+      cors: false,
+      allowedHosts: ['localhost', '127.0.0.1', '::1'],
       hmr: process.env.ENABLE_HMR === 'true',
       ws: process.env.ENABLE_HMR === 'true' ? undefined : (false as const),
       watch:

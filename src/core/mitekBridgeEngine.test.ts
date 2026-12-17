@@ -1,10 +1,10 @@
+import { connectedBridgeFixture } from './testFixtures.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   applyBridgeSecurityVpnPatch,
   configureMitekBridge,
   connectMitekToMitek,
-  createInitialMitekBridgeState,
   disconnectMitekBridge,
   executeDeterministicChatBridgeCommand,
   runBridgeHandshakePing,
@@ -12,7 +12,7 @@ import {
 } from './mitekBridgeEngine.ts';
 
 test('Mitek_1 to Mitek_1 bridge connects, disconnects, configures, and pings cleanly', () => {
-  const init = createInitialMitekBridgeState();
+  const init = connectedBridgeFixture();
   assert.equal(init.bridge.sourceShipId, 'Mitek_1');
   assert.equal(init.bridge.targetShipId, 'Mitek_1');
   assert.equal(init.bridge.status, 'connected');
@@ -46,7 +46,7 @@ test('Mitek_1 to Mitek_1 bridge connects, disconnects, configures, and pings cle
 });
 
 test('chat control parser handles Polish commands for Mitek_1 bridge, Double VPN, and Air-Gap fail-closed', () => {
-  const init = createInitialMitekBridgeState();
+  const init = connectedBridgeFixture();
 
   const discCmd = executeDeterministicChatBridgeCommand(init, 'Rozłącz mostek');
   assert.equal(discCmd.matched, true);

@@ -1,6 +1,5 @@
 import type {
   AiStudioProjectSnapshot,
-  BridgeActionRecord,
   BridgeChatMessage,
   ChatChannelId,
   ChatEngineMode,
@@ -17,6 +16,7 @@ import { executeDeterministicChatBridgeCommand } from './mitekBridgeEngine.ts';
 import {
   classifyNeuralApiError,
   generateA100NeuralChatTurn,
+  neuralReply,
 } from './a100NeuralClient.ts';
 
 export const MAX_CHAT_MESSAGES_PER_CHANNEL = 40;
@@ -181,34 +181,13 @@ export async function processBridgeChatTurn(
         excludeMessageId: alreadyPersisted ? userMessage.id : undefined,
       });
 
-      let executedActions: BridgeActionRecord[] | undefined;
-      let deterministicNote: string | null = null;
-
-      if (neural.intentCommand) {
-        const resolved = executeDeterministicChatBridgeCommand(
-          workingState,
-          neural.intentCommand,
-          nowIso,
-          options.projectSnapshot,
-        );
-        if (resolved.matched) {
-          workingState = resolved.state;
-          executedActions = resolved.actions;
-          deterministicNote = resolved.replyText;
-          options.onNetworkStateChange?.(workingState);
-        }
-      }
-
       if (channel === 'mitek_1') {
         generatedReplies = [
           {
             senderName: 'Statek Mitek_1 · Subagent AI Studio',
             participantId: 'mitek_1',
             engineName: ENGINE_LABEL_A100,
-            content: deterministicNote
-              ? `${deterministicNote}\n\n${neural.mitek1}`
-              : neural.mitek1,
-            ...(executedActions ? { actions: executedActions } : {}),
+            content: neuralReply(neural, 'mitek1'),
           },
         ];
       } else if (channel === 'linux_shadow_si_vm') {
@@ -217,10 +196,7 @@ export async function processBridgeChatTurn(
             senderName: 'Linux_Shadow_SI_VM · SI VM',
             participantId: 'linux_shadow_si_vm',
             engineName: ENGINE_LABEL_A100,
-            content: deterministicNote
-              ? `${deterministicNote}\n\n${neural.linuxVm}`
-              : neural.linuxVm,
-            ...(executedActions ? { actions: executedActions } : {}),
+            content: neuralReply(neural, 'linuxVm'),
           },
         ];
       } else {
@@ -229,10 +205,7 @@ export async function processBridgeChatTurn(
             senderName: 'Statek Mitek_1 · Subagent AI Studio',
             participantId: 'mitek_1',
             engineName: ENGINE_LABEL_A100,
-            content: deterministicNote
-              ? `${deterministicNote}\n\n${neural.mitek1}`
-              : neural.mitek1,
-            ...(executedActions ? { actions: executedActions } : {}),
+            content: neuralReply(neural, 'mitek1'),
           },
           {
             senderName: 'Linux_Shadow_SI_VM · SI VM',

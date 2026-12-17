@@ -50,6 +50,8 @@ export async function restoreOperatorShieldSession(): Promise<ShieldSessionState
   if (existing) return existing;
   try {
     const res = await fetch('/api/security/shield/restore', {
+      headers: { 'X-Shadow-Restore': '1' },
+      redirect: 'error',
       cache: 'no-store',
       credentials: 'same-origin',
       signal: AbortSignal.timeout(8000),
@@ -78,6 +80,7 @@ export async function claimOperatorAdminPasscode(
 ): Promise<{ ok: true; session: ShieldSessionState } | { ok: false; error: string }> {
   try {
     const res = await fetch('/api/security/shield/claim', {
+      redirect: 'error',
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
@@ -115,15 +118,17 @@ export async function ensureOperatorShieldSession(
     const maxAttempts = 3;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       try {
+        const unicode = Boolean(adminToken && /[^\x20-\x7e]/.test(adminToken));
         const res = await fetch('/api/security/shield/session', {
+          redirect: 'error',
           signal: AbortSignal.timeout(8000),
           method: 'POST',
           credentials: 'same-origin',
           headers: {
             'Content-Type': 'application/json',
-            ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
+            ...(adminToken && !unicode ? { Authorization: `Bearer ${adminToken}` } : {}),
           },
-          body: JSON.stringify({ label }),
+          body: JSON.stringify(unicode ? { label, passcode: adminToken } : { label }),
         });
         if (res.status === 401) {
           window.dispatchEvent(new Event('shadow:authentication-required'));
@@ -197,6 +202,8 @@ export async function shieldFetch(input: RequestInfo | URL, init?: RequestInit):
   const res = await fetch(input, {
     ...init,
     headers,
+    redirect: 'error',
+    mode: 'same-origin',
   });
   if (res.status === 403) {
     try {

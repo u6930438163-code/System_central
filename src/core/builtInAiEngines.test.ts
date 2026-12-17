@@ -1,3 +1,4 @@
+import { connectedBridgeFixture } from './testFixtures.ts';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createInitialMitekBridgeState } from './mitekBridgeEngine.ts';
@@ -156,7 +157,7 @@ describe('built-in AI chat channels (Mitek_1, Linux_Shadow_SI_VM, Wszyscy)', () 
   });
 
   it('processes every bridge/Solar/VPN command and free conversation across all channels without blocks even under Air-Gap', async () => {
-    let state = createInitialMitekBridgeState('2026-12-16T16:00:00.000Z');
+    let state = connectedBridgeFixture('2026-12-16T16:00:00.000Z');
 
     // Shield toggle via chat on linux_shadow_si_vm
     const tShieldOff = await processBridgeChatTurn(state, 'Wyłącz osłonę', { channel: 'linux_shadow_si_vm' });

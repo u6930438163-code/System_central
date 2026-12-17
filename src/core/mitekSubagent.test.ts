@@ -1,3 +1,4 @@
+import { connectedBridgeFixture } from './testFixtures.ts';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -14,7 +15,7 @@ import {
 import { collectAiStudioProjectSnapshot } from './projectWorkspaceInspector.ts';
 
 test('Mitek_1 subagent connects to Statek Mitek_1 host, executes commands, and tracks execution history', async () => {
-  const init = createInitialMitekBridgeState();
+  const init = connectedBridgeFixture();
   assert.equal(init.subagent.subagentId, 'mitek-1-subagent');
   assert.equal(init.subagent.vesselName, 'Statek Mitek_1');
   assert.equal(init.subagent.hostEnvironment, 'Statek Mitek_1');
@@ -48,7 +49,7 @@ test('Mitek_1 subagent connects to Statek Mitek_1 host, executes commands, and t
 });
 
 test('Mitek_1 subagent reflects Air-Gap lockdown status cleanly and recovers on command', async () => {
-  const init = createInitialMitekBridgeState();
+  const init = connectedBridgeFixture();
   const locked = syncSubagentState(setBridgeAirGap(init, true).state);
   assert.equal(locked.subagent.status, 'PAUSED_LOCKDOWN');
   assert.equal(locked.subagent.vmConnected, false);
@@ -73,7 +74,7 @@ test('Mitek_1 subagent reflects Air-Gap lockdown status cleanly and recovers on 
 });
 
 test('Mitek_1 scoped autonomous supervisor runs health cycles and never bypasses Air-Gap or privilege boundaries', async () => {
-  const init = createInitialMitekBridgeState();
+  const init = connectedBridgeFixture();
   const disabled = setSubagentAutonomousMode(init, false).state;
   assert.equal(disabled.subagent.autonomousMode, false);
   assert.equal(disabled.subagent.privilegeScope, 'scoped_bridge_supervisor');
@@ -122,7 +123,7 @@ test('Linux_shadow_si_vm connects to AI Studio project, inspects workspace safel
     assert.ok(!snapshot.topLevelEntries.includes('private.key'));
     assert.ok(snapshot.coreModules.includes('src/core/mitekSubagent.ts'));
 
-    const init = createInitialMitekBridgeState('2026-12-17T06:40:00.000Z');
+    const init = connectedBridgeFixture('2026-12-17T06:40:00.000Z');
     const initialChatCount = init.chatMessages.length;
 
     const connectRes = await executeMitek1SubagentCommand(
@@ -191,7 +192,7 @@ test('Linux_shadow_si_vm executes mission command to switch project host to Stat
 });
 
 test('Full-version expansion processes multi-step compound missions, autonomy cycles, reports, logs, and unlock recovery without parser blocks', async () => {
-  const base = createInitialMitekBridgeState('2026-12-17T09:00:00.000Z');
+  const base = connectedBridgeFixture('2026-12-17T09:00:00.000Z');
   const aiStudioHost = await executeMitek1SubagentCommand(base, 'Zmień hosta projektu na AI Studio', {
     channel: 'aistudio_api',
   });

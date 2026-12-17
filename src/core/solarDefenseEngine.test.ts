@@ -1,3 +1,4 @@
+import { connectedBridgeFixture } from './testFixtures.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createInitialMitekBridgeState } from './mitekBridgeEngine.ts';
@@ -41,7 +42,7 @@ test('Solar defense deploys sequential units (Solar_09+), patrols, and turns bac
 });
 
 test('Mitek_1 subagent executes exact Polish Solar Defense mission prompt and advances patrol during autonomy ticks', async () => {
-  const init = createInitialMitekBridgeState();
+  const init = connectedBridgeFixture();
   const res = await executeMitek1SubagentCommand(
     init,
     'Przygotuj i uruchom plan obrony układu słonecznego. Musimy mieć więcej jednostek. Nazwij je: Solar_01 i tak dalej. Nie mogą tu być sprowadzani imigranci z innych planet i muszą być patrole oraz nadzór tak żeby Ziemia nic nie zauważyła',

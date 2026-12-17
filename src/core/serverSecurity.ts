@@ -1,125 +1,87 @@
+import type { IncomingMessage } from 'node:http';
 import type { BridgeChatMessage } from '../types/mitekBridge.ts';
+import { createVpnIngress, hasForwardingHeaders, isValidExit, normalizeIp } from './vpnIngress.ts';
 
-function normalizePreviewSiblingHost(hostname: string): string {
-  const lower = hostname.toLowerCase();
-  if (lower.startsWith('ais-pre-')) return `ais-dev-${lower.slice('ais-pre-'.length)}`;
-  return lower;
-}
+type Peer = Pick<IncomingMessage, 'headers'> & {
+  socket: { remoteAddress?: string; localAddress?: string };
+};
 
-function isTrustedRemoteOriginHost(
-  hostname: string,
-  expectedHostNames?: Set<string>
-): boolean {
-  const lower = hostname.toLowerCase();
-  if (lower.endsWith('.run.app')) {
-    if (expectedHostNames && expectedHostNames.size > 0) {
-      if (expectedHostNames.has(lower)) return true;
-      const normalizedOrigin = normalizePreviewSiblingHost(lower);
-      for (const expected of expectedHostNames) {
-        if (normalizePreviewSiblingHost(expected) === normalizedOrigin) {
-          return true;
-        }
-      }
-      return false;
-    }
-    return lower.startsWith('ais-dev-') || lower.startsWith('ais-pre-');
-  }
-  return (
-    lower === 'aistudio.google.com' ||
-    lower.endsWith('.usercontent.goog') ||
-    lower.endsWith('.googleusercontent.com')
+function localAuthority(host: string | undefined, port: number): boolean {
+  const name = host?.toLowerCase();
+  return ['localhost', '127.0.0.1', '[::1]'].some(
+    (addr) => name === addr + ':' + port || (port === 80 && name === addr)
   );
 }
 
-export function isTrustedLocalWebSocketOrigin(
-  origin: string,
-  host: string | undefined,
-  port: number,
-  forwardedHost?: string | string[]
-): boolean {
-  if (!origin || !host) {
-    return false;
+export function isDirectLoopbackRequest(req: Peer, port: number): boolean {
+  const address = normalizeIp(req.socket.remoteAddress);
+  return (address === '127.0.0.1' || address === '::1') &&
+    !hasForwardingHeaders(req) && localAuthority(req.headers.host, port);
+}
+
+function previewOrigin(raw: string): URL {
+  const url = new URL(raw);
+  if (url.protocol !== 'https:' || url.origin !== raw || url.hostname.includes('*')) {
+    throw new Error('SHADOW_PREVIEW_ORIGIN must be one exact HTTPS origin without a trailing slash.');
   }
+  return url;
+}
 
-  let originUrl: URL;
-  try {
-    originUrl = new URL(origin);
-  } catch {
-    return false;
+// Pin the ingress mode once. A missing or expired VPN proof can never select a weaker mode.
+export function createIngressPolicy(port: number, isolated: boolean, env: NodeJS.ProcessEnv) {
+  const vpn = isolated || Boolean(env.SHADOW_VPN_EXIT_IP?.trim()) || env.SHADOW_REQUIRE_DOUBLE_VPN === '1';
+  const preview = env.SHADOW_PREVIEW_ORIGIN?.trim() || '';
+  const proxy = normalizeIp(env.SHADOW_PREVIEW_PROXY_IP?.trim());
+  const remote = vpn || Boolean(preview || env.SHADOW_PREVIEW_PROXY_IP?.trim());
+  const strongToken = /^[!-~]{32,256}$/.test(env.SHADOW_ADMIN_TOKEN?.trim() || '');
+  if (env.SHADOW_ADMIN_TOKEN?.trim() && !remote && !/^[!-~]{12,256}$/.test(env.SHADOW_ADMIN_TOKEN.trim())) {
+    throw new Error('Use a random local SHADOW_ADMIN_TOKEN (12-256 ASCII characters).');
   }
-
-  const originProtocol = originUrl.protocol;
-  if (originProtocol !== 'http:' && originProtocol !== 'https:') {
-    return false;
+  if (remote && !strongToken) throw new Error('Remote access requires a random SHADOW_ADMIN_TOKEN (32-256 ASCII characters).');
+  if (vpn && (preview || proxy)) throw new Error('VPN and preview ingress are mutually exclusive.');
+  if (vpn && (!isolated || !isValidExit(env.SHADOW_VPN_EXIT_IP))) {
+    throw new Error('VPN access requires host isolation and SHADOW_VPN_EXIT_IP.');
   }
+  if (remote && !vpn && (!preview || !proxy || ['0.0.0.0', '::'].includes(proxy))) {
+    throw new Error('Preview requires SHADOW_PREVIEW_ORIGIN and SHADOW_PREVIEW_PROXY_IP.');
+  }
+  const expected = preview ? previewOrigin(preview) : null;
+  const matchesVpnExit = createVpnIngress(env.SHADOW_VPN_EXIT_IP, strongToken);
+  const localProxy = proxy === '127.0.0.1' || proxy === '::1';
+  const address = vpn ? normalizeIp(env.SHADOW_VPN_EXIT_IP?.trim()) : proxy;
+  const bind = !remote ? '127.0.0.1' : localProxy ? proxy! : address?.includes(':') ? '::' : '0.0.0.0';
 
-  const originHostname = originUrl.hostname.toLowerCase();
-  const originHost = originUrl.host.toLowerCase();
-
-  const localNames = new Set(['localhost', '127.0.0.1', '0.0.0.0', '[::1]']);
-  const localHosts = new Set([
-    `localhost:${port}`,
-    `127.0.0.1:${port}`,
-    `0.0.0.0:${port}`,
-    'localhost',
-    '127.0.0.1',
-    '0.0.0.0',
-  ]);
-
-  const cleanHostHeader = host.toLowerCase().trim();
-  const cleanHostName = cleanHostHeader.split(':')[0];
-  const rawForwarded = Array.isArray(forwardedHost) ? forwardedHost[0] : forwardedHost;
-  const cleanForwardedFull = rawForwarded?.split(',')[0]?.trim().toLowerCase() ?? '';
-  const cleanForwardedHost = cleanForwardedFull.split(':')[0] ?? '';
-  const expectedRemoteHostNames = new Set<string>(
-    [cleanHostName, cleanForwardedHost].filter((v) => v.length > 0 && !localHosts.has(v))
-  );
-
-  if (localHosts.has(cleanHostHeader)) {
-    if (
-      origin === `http://${cleanHostHeader}` ||
-      origin === `https://${cleanHostHeader}` ||
-      origin === `http://localhost:${port}` ||
-      origin === `http://127.0.0.1:${port}`
-    ) {
-      return true;
+  function originFor(req: Peer): string | null {
+    const host = req.headers.host?.toLowerCase();
+    if (!host) return null;
+    if (vpn) {
+      // Only a direct connection to this server's address inside WireGuard.
+      const ip = normalizeIp(req.socket.localAddress);
+      if (!ip || !matchesVpnExit(req)) return null;
+      const addr = ip.includes(':') ? '[' + ip + ']' : ip;
+      if (host !== addr + ':' + port && !(port === 80 && host === addr)) return null;
+    } else if (expected) {
+      if (normalizeIp(req.socket.remoteAddress) !== proxy ||
+          req.headers['x-forwarded-proto'] !== 'https' || req.headers.forwarded !== undefined) return null;
+      const forwarded = req.headers['x-forwarded-host'];
+      if (forwarded !== undefined && forwarded !== expected.host) return null;
+      if (host !== expected.host && !(localAuthority(host, port) && forwarded === expected.host)) return null;
+      return expected.origin;
+    } else if (!isDirectLoopbackRequest(req, port)) {
+      return null;
     }
-    // Allow reverse-proxied local preview (e.g. AI Studio container nginx on NGINX_PORT=8080)
-    const nginxPort = String(process.env.NGINX_PORT || '8080').trim();
-    if (
-      cleanForwardedHost.length > 0 &&
-      localNames.has(cleanForwardedHost) &&
-      localNames.has(originHostname) &&
-      (originUrl.port === nginxPort ||
-        originUrl.port === String(port) ||
-        originHost === cleanForwardedFull)
-    ) {
-      return true;
-    }
-    if (
-      originProtocol === 'https:' &&
-      isTrustedRemoteOriginHost(originHostname, expectedRemoteHostNames)
-    ) {
-      return true;
-    }
-    return false;
+    return new URL('http://' + host).origin;
   }
 
-  const isTrustedTargetHost =
-    cleanHostName.endsWith('.run.app') ||
-    isTrustedRemoteOriginHost(cleanHostName, expectedRemoteHostNames) ||
-    (cleanForwardedHost.length > 0 &&
-      (cleanForwardedHost.endsWith('.run.app') ||
-        isTrustedRemoteOriginHost(cleanForwardedHost, expectedRemoteHostNames)));
-
-  if (isTrustedTargetHost) {
-    return (
-      originHost === cleanHostHeader ||
-      isTrustedRemoteOriginHost(originHostname, expectedRemoteHostNames)
-    );
-  }
-
-  return false;
+  return {
+    bind, vpn, remote, preview: Boolean(expected),
+    allows(req: Peer, requireOrigin = false): boolean {
+      const expectedOrigin = originFor(req);
+      const origin = req.headers.origin;
+      return expectedOrigin !== null &&
+        (origin === undefined ? !requireOrigin : origin === expectedOrigin);
+    },
+  };
 }
 
 export function sanitizeServerChatHistory(
@@ -128,60 +90,4 @@ export function sanitizeServerChatHistory(
 ): BridgeChatMessage[] {
   if (!Array.isArray(messages)) return [];
   return messages.slice(-maxMessages);
-}
-
-/** Trust a credential-free bootstrap only for a direct, non-proxied loopback request. */
-export function isDirectLoopbackRequest(
-  remoteAddress: string | undefined,
-  host: string | undefined,
-  forwarded: boolean
-): boolean {
-  if (forwarded || !['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(remoteAddress ?? '')) return false;
-  try {
-    const parsed = new URL('http://' + (host ?? ''));
-    return ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname) && !parsed.username && !parsed.password && parsed.pathname === '/';
-  } catch {
-    return false;
-  }
-}
-
-export function isTrustedPreviewIngressRequest(
-  host: string | undefined,
-  forwardedHost: string | string[] | undefined,
-  origin: string | undefined,
-  port: number
-): boolean {
-  const cleanHost = (host ?? '').trim().toLowerCase();
-  if (!cleanHost) return false;
-
-  const hostName = cleanHost.split(':')[0];
-  const rawForwarded = Array.isArray(forwardedHost) ? forwardedHost[0] : forwardedHost;
-  const cleanForwarded = rawForwarded?.split(',')[0]?.trim().toLowerCase().split(':')[0] ?? '';
-
-  const localNames = new Set(['localhost', '127.0.0.1', '0.0.0.0', '[::1]']);
-  const isHostTrusted =
-    localNames.has(hostName) ||
-    hostName.endsWith('.run.app') ||
-    hostName === 'aistudio.google.com' ||
-    hostName.endsWith('.usercontent.goog') ||
-    hostName.endsWith('.googleusercontent.com');
-
-  const isForwardedTrusted =
-    !cleanForwarded ||
-    localNames.has(cleanForwarded) ||
-    cleanForwarded.endsWith('.run.app') ||
-    cleanForwarded === 'aistudio.google.com' ||
-    cleanForwarded.endsWith('.usercontent.goog') ||
-    cleanForwarded.endsWith('.googleusercontent.com');
-
-  if (!isHostTrusted || !isForwardedTrusted) {
-    return false;
-  }
-
-  const trimmedOrigin = origin?.trim() ?? '';
-  if (trimmedOrigin.length > 0 && trimmedOrigin !== 'null') {
-    return isTrustedLocalWebSocketOrigin(trimmedOrigin, host, port, forwardedHost);
-  }
-
-  return true;
 }

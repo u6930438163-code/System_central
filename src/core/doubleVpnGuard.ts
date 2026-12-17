@@ -3,8 +3,8 @@ import type { DoubleVpnPatch, DoubleVpnPolicyState, MitekBridgeState } from '../
 export const MITEK1_DOUBLE_VPN_HOP1_ENDPOINT = 'wg0-orbital-entry.mitek-1.internal:51820';
 export const MITEK1_DOUBLE_VPN_HOP2_ENDPOINT = 'wg1-mitek1-core.binary-hyperspace.internal:51821';
 
-const UNVERIFIED =
-  'Kill Switch: przerwany podwójny tunel WireGuard ze statkiem Mitek_1. Ruch bezpośredni i single-VPN zablokowany.';
+export const UNVERIFIED =
+  'Kill Switch: brak aktualnego potwierdzenia obu tuneli WireGuard i zapory hosta. Ruch bezpośredni i single-VPN zablokowany.';
 
 const VALID_VPN_ENDPOINT_PATTERN = /^[a-z0-9][a-z0-9.-]{1,180}:([1-9][0-9]{0,4})$/i;
 
@@ -16,7 +16,7 @@ function isValidVpnEndpoint(endpoint: string): boolean {
   return Number.isInteger(port) && port >= 1 && port <= 65535;
 }
 
-export function createInitialDoubleVpnPolicy(nowIso = new Date().toISOString()): DoubleVpnPolicyState {
+export function createInitialDoubleVpnPolicy(verifiedAt: string | null = null): DoubleVpnPolicyState {
   return {
     enforceDoubleVpnOnly: true,
     requestedMode: 'double-vpn',
@@ -26,7 +26,7 @@ export function createInitialDoubleVpnPolicy(nowIso = new Date().toISOString()):
       protocol: 'WireGuard',
       endpoint: MITEK1_DOUBLE_VPN_HOP1_ENDPOINT,
       cipher: 'ChaCha20-Poly1305',
-      connected: true,
+      connected: verifiedAt !== null,
       latencyMs: 11,
     },
     hop2: {
@@ -35,19 +35,20 @@ export function createInitialDoubleVpnPolicy(nowIso = new Date().toISOString()):
       protocol: 'WireGuard',
       endpoint: MITEK1_DOUBLE_VPN_HOP2_ENDPOINT,
       cipher: 'ChaCha20-Poly1305 + PQ-PSK',
-      connected: true,
+      connected: verifiedAt !== null,
       latencyMs: 16,
     },
-    tunnelActive: true,
-    killSwitchEngaged: false,
-    blockReason: null,
+    tunnelActive: verifiedAt !== null,
+    killSwitchEngaged: verifiedAt === null,
+    operatorBlocked: false,
+    blockReason: verifiedAt === null ? UNVERIFIED : null,
     blockedAttemptsCount: 0,
-    lastVerifiedAt: nowIso,
+    lastVerifiedAt: verifiedAt,
   };
 }
 
 export function evaluateDoubleVpnGate(policy: DoubleVpnPolicyState): { allowed: boolean; reason: string | null } {
-  if (!policy.enforceDoubleVpnOnly || policy.requestedMode !== 'double-vpn') {
+  if (!policy.lastVerifiedAt || policy.operatorBlocked || !policy.enforceDoubleVpnOnly || policy.requestedMode !== 'double-vpn') {
     return { allowed: false, reason: 'Dozwolone jest wyłącznie Double VPN (Fail-Closed).' };
   }
   const hop1Endpoint = policy.hop1.endpoint.trim();
@@ -66,16 +67,32 @@ export function evaluateDoubleVpnGate(policy: DoubleVpnPolicyState): { allowed: 
   return { allowed: true, reason: null };
 }
 
+export function isDoubleVpnPatch(input: unknown): input is DoubleVpnPatch {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return false;
+  const patch = input as DoubleVpnPatch;
+  const keys = Object.keys(patch);
+  if (!keys.length || keys.some(k => !['requestedMode', 'hop1', 'hop2', 'restoreDoubleVpn'].includes(k))) return false;
+  if (patch.requestedMode !== undefined && !['double-vpn', 'direct', 'single-vpn'].includes(patch.requestedMode)) return false;
+  if (patch.restoreDoubleVpn !== undefined && typeof patch.restoreDoubleVpn !== 'boolean') return false;
+  return [patch.hop1, patch.hop2].every(hop => hop === undefined || (
+    hop !== null && typeof hop === 'object' && !Array.isArray(hop) &&
+    Object.keys(hop).every(k => ['protocol', 'endpoint', 'connected'].includes(k)) &&
+    (hop.endpoint === undefined || (typeof hop.endpoint === 'string' && hop.endpoint.length <= 192)) &&
+    (hop.protocol === undefined || hop.protocol === 'WireGuard') &&
+    (hop.connected === undefined || typeof hop.connected === 'boolean')
+  ));
+}
+
 export function applyDoubleVpnPatch(
   state: MitekBridgeState,
   patch: DoubleVpnPatch,
   nowIso = new Date().toISOString()
 ): { ok: true; state: MitekBridgeState; logMessage: string; blocked: boolean } | { ok: false; error: string } {
-  if (patch.requestedMode && !['double-vpn', 'direct', 'single-vpn'].includes(patch.requestedMode)) {
-    return { ok: false, error: 'Nieprawidłowy tryb VPN.' };
+  if (!isDoubleVpnPatch(patch)) {
+    return { ok: false, error: 'Nieprawidłowe ustawienia VPN.' };
   }
 
-  const old = state.doubleVpn ?? createInitialDoubleVpnPolicy(nowIso);
+  const old = state.doubleVpn ?? createInitialDoubleVpnPolicy();
 
   if (patch.requestedMode === 'direct' || patch.requestedMode === 'single-vpn') {
     const modeLabel =
@@ -93,7 +110,7 @@ export function applyDoubleVpnPatch(
       killSwitchEngaged: true,
       blockReason: reason,
       blockedAttemptsCount: old.blockedAttemptsCount + 1,
-      lastVerifiedAt: nowIso,
+      operatorBlocked: true,
     };
     return {
       ok: true,
@@ -112,8 +129,12 @@ export function applyDoubleVpnPatch(
     };
   }
 
+  if (!old.lastVerifiedAt && (patch.restoreDoubleVpn || (patch.hop1?.connected !== false && patch.hop2?.connected !== false))) {
+    return { ok: false, error: UNVERIFIED };
+  }
+
   if (patch.restoreDoubleVpn) {
-    const base = createInitialDoubleVpnPolicy(nowIso);
+    const base = createInitialDoubleVpnPolicy(old.lastVerifiedAt);
     const hop1Endpoint =
       patch.hop1?.endpoint?.trim() && isValidVpnEndpoint(patch.hop1.endpoint)
         ? patch.hop1.endpoint.trim()
@@ -148,7 +169,7 @@ export function applyDoubleVpnPatch(
       killSwitchEngaged: false,
       blockReason: null,
       blockedAttemptsCount: old.blockedAttemptsCount,
-      lastVerifiedAt: nowIso,
+      operatorBlocked: false,
     };
 
     const nextStatus =
@@ -204,7 +225,7 @@ export function applyDoubleVpnPatch(
       killSwitchEngaged: true,
       blockReason: reason,
       blockedAttemptsCount: old.blockedAttemptsCount + 1,
-      lastVerifiedAt: nowIso,
+      operatorBlocked: true,
     };
     return {
       ok: true,
@@ -233,7 +254,7 @@ export function applyDoubleVpnPatch(
     killSwitchEngaged: false,
     blockReason: null,
     blockedAttemptsCount: old.blockedAttemptsCount,
-    lastVerifiedAt: nowIso,
+    operatorBlocked: false,
   };
 
   return {
@@ -256,7 +277,7 @@ export function recordDoubleVpnBlockedAttempt(
   actionLabel: string,
   nowIso = new Date().toISOString()
 ): { state: MitekBridgeState; reason: string } {
-  const old = state.doubleVpn ?? createInitialDoubleVpnPolicy(nowIso);
+  const old = state.doubleVpn ?? createInitialDoubleVpnPolicy();
   const reason = old.blockReason || UNVERIFIED;
   return {
     reason,
@@ -270,7 +291,6 @@ export function recordDoubleVpnBlockedAttempt(
         killSwitchEngaged: true,
         blockReason: reason,
         blockedAttemptsCount: old.blockedAttemptsCount + 1,
-        lastVerifiedAt: nowIso,
       },
       bridge: {
         ...state.bridge,

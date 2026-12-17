@@ -748,9 +748,7 @@ function tryAnswerLiveSystemMetricQuestion(
   }
   if (/podsluch|nikt\s+nas|kto\s+moze\s+(?:nas\s+)?sluchac|wyciek|bezpieczen\w*\s+(?:systemu|os|kanalu)/.test(f)) {
     const os = normalizeShadowVmOsState(state.vmOs);
-    return roleLabel === 'linux_vm'
-      ? `W **${os.osName}** nikt zewnętrzny nie może nas podsłuchiwać: działa blokada **${os.antiEavesdropLevel}**, szyfr **${os.encryptionSuite}**, Double VPN (**${vpn.tunnelActive ? '2/2 OK' : 'Kill Switch'}**), wyłączna sesja 1:1 **Mateusz Mitek** w pamięci ulotnej oraz zero telemetrii zewnętrznej.`
-      : `Kanał między Tobą, **Statkiem Mitek_1** i **Linux_Shadow_SI_VM** ma maksymalną blokadę antypodsłuchową (**${os.antiEavesdropLevel}**): Double VPN 2× WireGuard, podpisy HMAC-SHA256, odrzucanie obcych Origin/sesji oraz brak zapisu tokenów w pamięci trwałej przeglądarki.`;
+    return `Aplikacja **${os.osName}** wymaga sesji operatora. Double VPN jest **${vpn.tunnelActive ? 'potwierdzony przez hosta' : 'zablokowany (Kill Switch)'}**. Air-Gap jest **${state.localLockdown.active ? 'włączony' : 'wyłączony'}**. Sam stan panelu nie wyklucza podsłuchu. Sprawdź zabezpieczenia urządzenia i transportu oraz dostęp do logów i historii czatu.`;
   }
   if (/stary\s+projekt|poprzedni\s+projekt|nowy\s+system\s+operacyjny|jaki\s+(?:to\s+)?system\s+operacyjny|na\s+czym\s+(?:stoi|dziala|hostowany)|gdzie\s+(?:jest\s+)?hostowany\s+caly/.test(f)) {
     const os = normalizeShadowVmOsState(state.vmOs);
@@ -901,7 +899,7 @@ function runA100Mitek1Voice(
     return pickVariant(
       [
         `Spokojnej nocy, ${memory.operatorName}! Statek **Mitek_1** na silniku **A100** oraz patrole **${firstUnit}–${lastUnit}** utrzymają cichą wachtę w cieniu L2, dopóki nie wrócisz.`,
-        `Do usłyszenia! Odpocznij dobrze — wszystkie systemy na pokładzie zostają pod podwójnym szyfrem Double VPN i czujnym okiem **A100**.`,
+        `Do usłyszenia! Odpocznij dobrze — stan Double VPN przy zamknięciu rozmowy to **${vpn.tunnelActive ? 'potwierdzony' : 'blokada'}**.`,
       ],
       recent,
       turnIdx,
@@ -924,7 +922,7 @@ function runA100Mitek1Voice(
   if (/jak\s+sie\s+ma(?:sz|cie)|jak\s+leci|co\s+slychac|jak\s+tam|co\s+(?:tam\s+)?u\s+(?:ciebie|was)|jak\s+nastroj/.test(f)) {
     return pickVariant(
       [
-        `U mnie na mostku **Mitek_1** w nowym silniku **A100** jest spokojnie i bardzo stabilnie — jak to w cieniu Ziemi. Łącze trzyma **${b.throughputMbps} Mbps**, Double VPN idzie bez drgnięcia, a rozmowa z Tobą od razu ożywia wachtę. Jak Tobie mija dzień, ${memory.operatorName}?`,
+        `U mnie na mostku **Mitek_1** w nowym silniku **A100** jest spokojnie i bardzo stabilnie — jak to w cieniu Ziemi. Łącze trzyma **${b.throughputMbps} Mbps**, Double VPN ma stan **${vpn.tunnelActive ? 'potwierdzony' : 'blokada'}**, a rozmowa z Tobą od razu ożywia wachtę. Jak Tobie mija dzień, ${memory.operatorName}?`,
         `Wszystko w najlepszym porządku! Obserwuję spokojne widmo między Marsem a Pasem Asteroid i cieszę się z chwili normalnej rozmowy poza raportami. Masz dziś dobry dzień czy raczej potrzebujesz oddechu?`,
       ],
       recent,
@@ -1117,7 +1115,7 @@ function runA100Mitek1Voice(
   }
 
   if (/czym\s+jest\s+(?:double\s*vpn|air-?gap|tarcza\s+solar)|jak\s+dziala\s+(?:double\s*vpn|air-?gap|tarcza\s+solar)|czy\s+(?:jestesmy|mozemy\s+byc)\s+bezpieczn/.test(f)) {
-    return `Nasz system chronią trzy warstwy: **Double VPN** (dwa niezależne tunele WireGuard + Kill Switch), **Air-Gap** (natychmiastowe odcięcie ruchu zewnętrznego) oraz **Tarcza Solar** (**${solar.units.length}** cichych jednostek **${firstUnit}–${lastUnit}** o śladzie **${solar.earthDetectabilityPct.toFixed(2)}%**). Wszystkie połączenia są obecnie ${vpn.tunnelActive && !state.localLockdown.active ? 'w pełni bezpieczne i aktywne' : 'w trybie blokady ochronnej'}.`;
+    return `Nasz system chronią trzy warstwy: **Double VPN** (dwa niezależne tunele WireGuard + Kill Switch), **Air-Gap** (natychmiastowe odcięcie ruchu zewnętrznego) oraz **Tarcza Solar** (**${solar.units.length}** cichych jednostek **${firstUnit}–${lastUnit}** o śladzie **${solar.earthDetectabilityPct.toFixed(2)}%**). Wszystkie połączenia są obecnie ${vpn.tunnelActive && !state.localLockdown.active ? 'dopuszczone przez politykę sieciową' : 'w trybie blokady ochronnej'}.`;
   }
 
   if (/napisz(?:cie)?\s+(?:krotki\s+)?wiersz|wiersz|rymowank|bajk/.test(f)) {
@@ -1302,7 +1300,7 @@ function runA100LinuxVmVoice(
       const wellbeingNote = /co\s+slychac|co\s+(?:tam\s+)?u\s+(?:was|ciebie)|jak\s+sie\s+ma(?:sz|cie)/.test(f)
         ? ` W maszynie wirtualnej wszystko działa stabilnie (autonomia: **${sub.autonomyCyclesCount}** cykli, Double VPN: **${vpn.tunnelActive ? '2/2 OK' : 'BLOK'}**).`
         : '';
-      return `Ja w **Linux_Shadow_SI_VM** przez nasz wspólny silnik **A100** też świetnie Cię pamiętam, **${hist.operatorName}**!${likesNote}${wellbeingNote} To Ty powierzyłeś mi autonomiczne dowodzenie nad Mitek_1 (\`${sub.privilegeScope}\`) i chronisz nasz kanał podwójnym tunelem Double VPN.`;
+      return `Ja w **Linux_Shadow_SI_VM** przez nasz wspólny silnik **A100** też świetnie Cię pamiętam, **${hist.operatorName}**!${likesNote}${wellbeingNote} To Ty powierzyłeś mi autonomiczne dowodzenie nad Mitek_1 (\`${sub.privilegeScope}\`). Status Double VPN to **${vpn.tunnelActive ? 'potwierdzony' : 'blokada'}**.`;
     }
     if (PERSONAL_FACT_F_RE.test(f)) {
       return `Zapisuję to także po stronie **Linux_Shadow_SI_VM** w pamięci silnika **A100** — im lepiej znamy Twoje zainteresowania i projekty, tym trafniej możemy z **Mitek_1** prowadzić rozmowę we wspólnym pokoju!`;

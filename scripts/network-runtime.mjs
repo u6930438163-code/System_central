@@ -5,7 +5,6 @@ import dgram from 'node:dgram';
 
 const proofDir = '/run/shadow-double-vpn';
 let paused = false;
-let managedTunnelVerified = false;
 let installed = false;
 const outboundTcp = new Set();
 const outboundUdp = new Set();
@@ -31,29 +30,27 @@ export function readVpnProof() {
     const dir = fs.lstatSync(proofDir);
     const file = fs.lstatSync(proofDir + '/status.json');
     if (!dir.isDirectory() || dir.uid !== 0 || (dir.mode & 0o022) ||
-        !file.isFile() || file.uid !== 0 || (file.mode & 0o022) || file.size > 4096) return null;
+        !file.isFile() || file.nlink !== 1 || file.uid !== 0 || (file.mode & 0o022) || file.size > 4096) return null;
     const proof = JSON.parse(fs.readFileSync(proofDir + '/status.json', 'utf8'));
+    const age = Date.now() - proof.timestamp;
     if (proof.namespace !== ns || !Number.isSafeInteger(proof.timestamp) ||
-        Math.abs(Date.now() - proof.timestamp) > 12000 ||
+        age < 0 || age >= 12000 ||
         proof.policy !== 'shadow-nested-wireguard-v2') return null;
     return proof;
   } catch { return null; }
 }
 
 export function isKernelIsolationActive() { return Boolean(readVpnProof()); }
+export function readVerifiedVpnProof() {
+  const proof = readVpnProof();
+  return proof?.hop1 === true && proof.hop2 === true && proof.firewall === true ? proof : null;
+}
 export function isDoubleVpnVerified() {
-  if (paused) return false;
-  const p = readVpnProof();
-  if (p?.hop1 === true && p?.hop2 === true && p?.firewall === true) return true;
-  return managedTunnelVerified;
+  return !paused && readVerifiedVpnProof() !== null;
 }
 export function setNetworkPaused(value) {
   paused = Boolean(value);
   if (paused) disconnectOutbound();
-}
-export function setManagedDoubleVpnVerified(value) {
-  managedTunnelVerified = Boolean(value);
-  if (!managedTunnelVerified) disconnectOutbound();
 }
 export function requireDoubleVpn() {
   if (!isDoubleVpnVerified()) throw new Error('DOUBLE_VPN_REQUIRED: brak zweryfikowanego podwójnego tunelu; połączenie odrzucone.');
@@ -61,7 +58,7 @@ export function requireDoubleVpn() {
 export function installNetworkGuard() {
   if (installed) return;
   installed = true;
-  // Defense-in-depth in managed runtimes without the Linux namespace. No direct outbound TCP/UDP.
+  // Application guard complements the host namespace and nftables policy.
   const realFetch = globalThis.fetch;
   globalThis.fetch = async (input, init) => {
     requireDoubleVpn();
@@ -70,7 +67,7 @@ export function installNetworkGuard() {
     for (const key of ['ORBITAL_VLLM_URL','ORBITAL_MCP_URL','LUCY01_VLLM_URL','LUCY01_MCP_URL','HYPERSPACE_MCP_URL']) {
       try { const u = new URL(process.env[key] || ''); if (u.protocol === 'https:' && !u.username && !u.password) allowed.add(u.origin); } catch {}
     }
-    if (!allowed.has(url.origin) || url.username || url.password) throw new Error('DOUBLE_VPN_POLICY: niezatwierdzony endpoint HTTPS.');
+    if (url.protocol !== 'https:' || !allowed.has(url.origin) || url.username || url.password) throw new Error('DOUBLE_VPN_POLICY: niezatwierdzony endpoint HTTPS.');
     return realFetch(input, { ...init, redirect: 'error' });
   };
   const tcpConnect = net.Socket.prototype.connect;

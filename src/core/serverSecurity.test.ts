@@ -7,6 +7,7 @@ import {
   hashAdminPasscode,
   isSuspiciousProbePath,
   isOperatorChatPayload,
+  isValidWebSocketClientFrame,
   createRuntimeSecurityTracker,
   redactSensitiveText,
   stripUnsafeObjectKeys,
@@ -14,74 +15,82 @@ import {
   verifyAndNormalizeSoleOperator,
 } from './securityHardening.ts';
 import {
-  isTrustedLocalWebSocketOrigin,
-  isTrustedPreviewIngressRequest,
+  createIngressPolicy,
   sanitizeServerChatHistory,
   isDirectLoopbackRequest,
 } from './serverSecurity.ts';
 import type { BridgeChatMessage } from '../types/mitekBridge.ts';
 
-test('accepts WebSocket origins served from localhost', () => {
-  assert.equal(isTrustedLocalWebSocketOrigin('http://localhost:3000', 'localhost:3000', 3000), true);
-  assert.equal(isTrustedLocalWebSocketOrigin('http://127.0.0.1:3000', '127.0.0.1:3000', 3000), true);
-  assert.equal(isTrustedLocalWebSocketOrigin('http://0.0.0.0:3000', '0.0.0.0:3000', 3000), true);
+const peer = (host: string, remoteAddress = '127.0.0.1', headers = {}) => ({
+  socket: { remoteAddress, localAddress: '192.0.2.2' },
+  headers: { host, ...headers },
+});
+const local = 'localhost:3000';
+const host = 'ais-pre-one.run.app';
+const origin = 'https://' + host;
+const admin = 'a'.repeat(48);
+const proxy = '192.0.2.5';
+const previewEnv = { SHADOW_PREVIEW_ORIGIN: origin, SHADOW_PREVIEW_PROXY_IP: proxy, SHADOW_ADMIN_TOKEN: admin };
+
+test('default ingress binds loopback and checks the actual peer, forwarding and port', () => {
+  const access = createIngressPolicy(3000, false, {});
+  assert.equal(access.bind, '127.0.0.1');
+  for (const p of [peer(local), peer('[::1]:3000', '::1'), peer('127.0.0.1:3000', '::ffff:127.0.0.1')]) {
+    assert.equal(isDirectLoopbackRequest(p, 3000), true);
+    assert.equal(access.allows(p), true);
+  }
+  for (const p of [peer(local, proxy), peer(host), peer('0.0.0.0:3000'), peer('localhost:9090'),
+    peer('user@localhost:3000'), peer(local, undefined, { 'x-forwarded-host': host }),
+    peer(local, undefined, { 'x-forwarded-proto': 'https' }), peer(local, undefined, { forwarded: 'for=abc' })]) {
+    assert.equal(isDirectLoopbackRequest(p, 3000), false);
+    assert.equal(access.allows(p), false);
+  }
 });
 
-test('accepts WebSocket origins from trusted Cloud Run and AI Studio preview domains (including reverse-proxied loopback Host)', () => {
-  const cloudRunHost = '44293082-a3c8-499d-8709-d3fe56290e22.run.app';
-  assert.equal(
-    isTrustedLocalWebSocketOrigin(`https://${cloudRunHost}`, cloudRunHost, 3000),
-    true
-  );
-  assert.equal(
-    isTrustedLocalWebSocketOrigin('https://aistudio.google.com', cloudRunHost, 3000),
-    true
-  );
-  assert.equal(
-    isTrustedLocalWebSocketOrigin(
-      'https://ais-dev-7ymfjs4c2fgclomydvhw26-873947482948.europe-west2.run.app',
-      'localhost:3000',
-      3000,
-      'ais-dev-7ymfjs4c2fgclomydvhw26-873947482948.europe-west2.run.app'
-    ),
-    true
-  );
-  assert.equal(
-    isTrustedLocalWebSocketOrigin(
-      'https://ais-pre-7ymfjs4c2fgclomydvhw26-873947482948.europe-west2.run.app',
-      '127.0.0.1:3000',
-      3000
-    ),
-    true
-  );
-  assert.equal(
-    isTrustedLocalWebSocketOrigin(
-      'https://873947482948-frame.scf.usercontent.goog',
-      'localhost:3000',
-      3000
-    ),
-    true
-  );
-  assert.equal(
-    isTrustedLocalWebSocketOrigin(
-      'https://preview-abc.googleusercontent.com',
-      cloudRunHost,
-      3000
-    ),
-    true
-  );
+test('WebSocket requires an exact Origin, HTTP checks Origin whenever supplied', () => {
+  const access = createIngressPolicy(3000, false, {});
+  assert.equal(access.allows(peer(local), true), false);
+  assert.equal(access.allows(peer(local, undefined, { origin: 'http://' + local }), true), true);
+  for (const origin of ['null', '', 'https://aistudio.google.com', 'https://ais-dev-other.run.app',
+    'https://other.usercontent.goog', 'https://foo.googleusercontent.com', 'http://localhost:3001',
+    'http://127.0.0.1:3000', 'https://' + local, 'http://' + local + '/']) {
+    assert.equal(access.allows(peer(local, undefined, { origin })), false);
+    assert.equal(access.allows(peer(local, undefined, { origin }), true), false);
+  }
 });
 
-test('rejects remote, mismatched, or missing WebSocket origins', () => {
-  assert.equal(isTrustedLocalWebSocketOrigin('https://evil.example', 'evil.example', 3000), false);
-  assert.equal(isTrustedLocalWebSocketOrigin('http://evil.example', 'localhost:3000', 3000), false);
-  assert.equal(isTrustedLocalWebSocketOrigin('https://evil.example', 'localhost:3000', 3000), false);
-  assert.equal(isTrustedLocalWebSocketOrigin('', 'localhost:3000', 3000), false);
-  assert.equal(isTrustedLocalWebSocketOrigin('http://localhost:3001', 'localhost:3000', 3000), false);
-  assert.equal(
-    isTrustedLocalWebSocketOrigin('https://evil.example', '44293082-a3c8-499d-8709-d3fe56290e22.run.app', 3000),
-    false
-  );
+test('preview requires an explicit proxy IP, HTTPS, admin token and exact tenant', () => {
+  const access = createIngressPolicy(3000, false, previewEnv);
+  const headers = { origin, 'x-forwarded-proto': 'https', 'x-forwarded-host': host };
+  assert.equal(access.allows(peer(local, proxy, headers), true), true);
+  assert.equal(access.allows(peer(host, proxy, { 'x-forwarded-proto': 'https' })), true);
+  for (const p of [peer(host, proxy), peer(host, '192.0.2.6', headers), peer(local),
+    peer(host, proxy, { ...headers, origin: 'null' }),
+    peer(host, proxy, { ...headers, origin: 'https://ais-dev-one.run.app' }),
+    peer(host, proxy, { ...headers, 'x-forwarded-proto': 'https, http' }),
+    peer(host, proxy, { ...headers, 'x-forwarded-host': host + ',other.test' })]) {
+    assert.equal(access.allows(p), false);
+  }
+  for (const config of [{ SHADOW_ADMIN_TOKEN: '' }, { SHADOW_ADMIN_TOKEN: 'short' },
+    { SHADOW_PREVIEW_ORIGIN: 'https://*.run.app' }, { SHADOW_PREVIEW_ORIGIN: 'http://' + host },
+    { SHADOW_PREVIEW_PROXY_IP: '' }, { SHADOW_VPN_EXIT_IP: '192.0.2.9' }]) {
+    assert.throws(() => createIngressPolicy(3000, false, { ...previewEnv, ...config }));
+  }
+});
+
+test('VPN mode requires isolation and the dedicated direct exit address', () => {
+  const config = { SHADOW_ADMIN_TOKEN: admin, SHADOW_VPN_EXIT_IP: '192.0.2.9' };
+  assert.throws(() => createIngressPolicy(3000, false, config));
+  assert.throws(() => createIngressPolicy(3000, true, {}));
+  assert.throws(() => createIngressPolicy(3000, true, { ...config, SHADOW_VPN_EXIT_IP: '::1' }));
+  const access = createIngressPolicy(3000, true, config);
+  const exit = config.SHADOW_VPN_EXIT_IP;
+  const ipHost = '192.0.2.2:3000';
+  assert.equal(access.allows(peer(ipHost, exit, { origin: 'http://' + ipHost }), true), true);
+  assert.equal(access.allows(peer(ipHost, proxy)), false);
+  assert.equal(access.allows(peer(ipHost, exit, { 'x-real-ip': exit })), false);
+  assert.equal(access.allows(peer(local)), false);
+  assert.equal(access.allows(peer('wrong.example', exit)), false);
 });
 
 test('sanitizeServerChatHistory limits message count cleanly', () => {
@@ -99,24 +108,12 @@ test('sanitizeServerChatHistory limits message count cleanly', () => {
   assert.equal(sanitized[9].id, 'msg-49');
 });
 
-test('rejects rogue external *.run.app origins that do not match host or AI Studio preview', () => {
-  const myCloudRunHost = '44293082-a3c8-499d-8709-d3fe56290e22.run.app';
-  assert.equal(
-    isTrustedLocalWebSocketOrigin(
-      'https://rogue-attacker-service.run.app',
-      myCloudRunHost,
-      3000
-    ),
-    false
-  );
-  assert.equal(
-    isTrustedLocalWebSocketOrigin(
-      'https://rogue-attacker-service.run.app',
-      'localhost:3000',
-      3000
-    ),
-    false
-  );
+test('only supported and correctly typed WS frames are accepted', () => {
+  for (const frame of [{ type: 'bridge:connect', powerPct: 60 }, { type: 'ping', t0: 123 },
+    { type: 'bridge:disconnect' }, { type: 'bridge:ping' }]) assert.equal(isValidWebSocketClientFrame(frame), true);
+  for (const frame of [[], null, { type: 'ping', t0: {} }, { type: 'bridge:connect', channelMode: 'bad' },
+    { type: 'bridge:ping', extra: true }, { type: 'bridge:connect', powerPct: 300 },
+    { type: 'security:airgap', active: false }]) assert.equal(isValidWebSocketClientFrame(frame), false);
 });
 
 test('stripUnsafeObjectKeys removes prototype pollution keys recursively', () => {
@@ -202,7 +199,7 @@ test('applyHardenedSecurityHeaders keeps preview assets iframe-compatible withou
     },
   } as unknown as import('express').Response;
 
-  applyHardenedSecurityHeaders(mockRes, { isApi: false, isHttps: true });
+  applyHardenedSecurityHeaders(mockRes, { isApi: false, isHttps: true, preview: true });
   assert.equal(headers.get('cross-origin-resource-policy'), 'cross-origin');
   assert.equal(headers.get('cross-origin-opener-policy'), 'same-origin-allow-popups');
   const csp = headers.get('content-security-policy') || '';
@@ -210,48 +207,15 @@ test('applyHardenedSecurityHeaders keeps preview assets iframe-compatible withou
   assert.equal(csp.includes("object-src 'none'"), true);
 });
 
-test('credential-free bootstrap is restricted to direct loopback requests', () => {
-  assert.equal(isDirectLoopbackRequest('127.0.0.1', 'localhost:3000', false), true);
-  assert.equal(isDirectLoopbackRequest('::1', '[::1]:3000', false), true);
-  assert.equal(isDirectLoopbackRequest('127.0.0.1', 'localhost:3000', true), false);
-  assert.equal(isDirectLoopbackRequest('127.0.0.1', 'preview.run.app', false), false);
-  assert.equal(isDirectLoopbackRequest('192.0.2.1', 'localhost:3000', false), false);
-});
-
-test('isTrustedPreviewIngressRequest permits AI Studio / Cloud Run preview hosts and blocks unknown hosts or forged origins', () => {
-  const host = 'ais-dev-5oshi6sc5p7nnzj6zudp5j-920677582370.europe-west2.run.app';
-  const siblingPreHost = 'ais-pre-5oshi6sc5p7nnzj6zudp5j-920677582370.europe-west2.run.app';
-  assert.equal(isTrustedPreviewIngressRequest(host, undefined, undefined, 3000), true);
-  assert.equal(isTrustedPreviewIngressRequest(host, host, `https://${host}`, 3000), true);
-  assert.equal(isTrustedPreviewIngressRequest('localhost:3000', host, `https://${host}`, 3000), true);
-  assert.equal(isTrustedPreviewIngressRequest('localhost:3000', host, `https://${siblingPreHost}`, 3000), true);
-  assert.equal(isTrustedPreviewIngressRequest('localhost:3000', '127.0.0.1', 'http://127.0.0.1:8080', 3000), true);
-  assert.equal(isTrustedPreviewIngressRequest(host, host, 'null', 3000), true);
-  assert.equal(isTrustedPreviewIngressRequest('evil.example', undefined, undefined, 3000), false);
-  assert.equal(isTrustedPreviewIngressRequest(host, 'evil.example', undefined, 3000), false);
-  assert.equal(isTrustedPreviewIngressRequest(host, undefined, 'https://evil.example', 3000), false);
-  assert.equal(isTrustedPreviewIngressRequest(undefined, undefined, undefined, 3000), false);
-});
-
-test('blocks arbitrary *.google.com subdomains and foreign ais-dev-* .run.app hosts when service host is known', () => {
-  const myServiceHost = 'ais-dev-5oshi6sc5p7nnzj6zudp5j-920677582370.europe-west2.run.app';
-  assert.equal(isTrustedLocalWebSocketOrigin(`https://${myServiceHost}`, myServiceHost, 3000), true);
-  assert.equal(
-    isTrustedLocalWebSocketOrigin(
-      'https://ais-dev-attacker-other.europe-west2.run.app',
-      myServiceHost,
-      3000
-    ),
-    false
-  );
-  assert.equal(
-    isTrustedLocalWebSocketOrigin('https://evil.google.com', myServiceHost, 3000),
-    false
-  );
-  assert.equal(
-    isTrustedLocalWebSocketOrigin('https://aistudio.google.com', myServiceHost, 3000),
-    true
-  );
+test('production UI blocks external framing and arbitrary WebSocket destinations', () => {
+  const values = new Map<string, string>();
+  const response = { setHeader: (k: string, v: string) => values.set(k, v) } as unknown as import('express').Response;
+  applyHardenedSecurityHeaders(response, { isProd: true });
+  const csp = values.get('Content-Security-Policy')!;
+  assert.match(csp, /frame-ancestors 'none'/);
+  assert.match(csp, /connect-src 'self';/);
+  assert.doesNotMatch(csp, /unsafe-eval|wss?:/);
+  assert.equal(values.get('X-Frame-Options'), 'DENY');
 });
 
 test('applyHardenedSecurityHeaders enforces same-origin CORP on APIs, form-action self, and strips unsafe-eval in prod', () => {

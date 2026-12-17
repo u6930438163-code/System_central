@@ -1,15 +1,13 @@
 import {
   installNetworkGuard,
-  isDoubleVpnVerified,
   isKernelIsolationActive,
-  readVpnProof,
-  setManagedDoubleVpnVerified,
-  setNetworkPaused,
+  readVerifiedVpnProof,
 } from './scripts/network-runtime.mjs';
 import { atomicPrivateWriteFile, ensurePrivateDirectory, readPrivateFile } from './src/core/privateRuntimeStore.ts';
-import { createVpnIngress } from './src/core/vpnIngress.ts';
+import { enforceRuntimeVpn } from './src/core/runtimeVpn.ts';
 import {
   ADMIN_PASSCODE_MIN_LENGTH,
+  WS_MAX_PAYLOAD_BYTES,
   type AdminPasscodeRecord,
   applyHardenedSecurityHeaders,
   createRuntimeSecurityTracker,
@@ -24,11 +22,10 @@ import {
 } from './src/core/securityHardening.ts';
 import {
   isDirectLoopbackRequest,
-  isTrustedLocalWebSocketOrigin,
-  isTrustedPreviewIngressRequest,
+  createIngressPolicy,
   sanitizeServerChatHistory,
 } from './src/core/serverSecurity.ts';
-import { createInitialDoubleVpnPolicy, recordDoubleVpnBlockedAttempt } from './src/core/doubleVpnGuard.ts';
+import { isDoubleVpnPatch, recordDoubleVpnBlockedAttempt } from './src/core/doubleVpnGuard.ts';
 import {
   applyBridgeSecurityVpnPatch,
   configureMitekBridge,
@@ -66,12 +63,12 @@ import {
 import {
   classifyNeuralApiError,
   generateA100NeuralMissionTurn,
+  neuralReply,
 } from './src/core/a100NeuralClient.ts';
 import type {
   BridgeChannelMode,
   ChatChannelId,
   ChatEngineMode,
-  DoubleVpnPatch,
   MitekBridgeState,
   SecurityAuditSnapshot,
   SolarUnitStatus,
@@ -103,6 +100,9 @@ function readCliFlag(flag: string): string | undefined {
 const PORT = Number(readCliFlag('--port') ?? process.env.PORT ?? 3000);
 if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) throw new Error('Invalid server port');
 
+const ingress = createIngressPolicy(PORT, isKernelIsolationActive(), process.env);
+const isProd = ingress.remote || process.env.NODE_ENV === 'production';
+const vpnReady = () => !ingress.vpn || readVerifiedVpnProof() !== null;
 const WORKSPACE_ROOT = path.resolve(process.cwd());
 const RUNTIME_MIRROR_ROOT = path.resolve(
   process.env.SHADOW_RUNTIME_STATE_DIR?.trim() ||
@@ -125,7 +125,7 @@ function readPersistedAdminAuth(): AdminPasscodeRecord | null {
     const raw = JSON.parse(readPrivateFile(ADMIN_AUTH_FILE, 4096)) as Partial<AdminPasscodeRecord>;
     if (
       raw &&
-      raw.version === 1 &&
+      (raw.version === 1 || raw.version === 2) &&
       typeof raw.salt === 'string' &&
       typeof raw.hash === 'string' &&
       /^[0-9a-f]{32}$/i.test(raw.salt) &&
@@ -154,12 +154,6 @@ function timingSafeTextEqual(a: string, b: string): boolean {
   return left.length === right.length && crypto.timingSafeEqual(left, right);
 }
 
-function isRequestProxied(req: http.IncomingMessage): boolean {
-  return ['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-real-ip'].some(
-    (key) => req.headers[key] !== undefined
-  );
-}
-
 function getAdminAuthMode(): 'claim_required' | 'token_required' {
   if (process.env.SHADOW_ADMIN_TOKEN?.trim() || cachedAdminAuthRecord || persistedAdminAuthInvalid) {
     return 'token_required';
@@ -177,18 +171,24 @@ function extractAdminBearerOrHeader(req: express.Request): string {
 
 function isAuthorizedAdminRequest(req: express.Request): boolean {
   const expected = process.env.SHADOW_ADMIN_TOKEN?.trim();
-  const candidate = extractAdminBearerOrHeader(req);
+  const header = extractAdminBearerOrHeader(req);
+  // Keep the API's bearer header and accept UTF-8 passwords via JSON for local logins.
+  const candidate = !expected && !ingress.remote && !header && typeof req.body?.passcode === 'string'
+    ? req.body.passcode.trim() : header;
   if (expected) {
     return candidate.length > 0 && timingSafeTextEqual(candidate, expected);
   }
   if (cachedAdminAuthRecord) {
-    return candidate.length > 0 && candidate.length <= 256 && verifyAdminPasscode(candidate, cachedAdminAuthRecord);
+    if (!candidate || candidate.length > 256 || !verifyAdminPasscode(candidate, cachedAdminAuthRecord)) return false;
+    if (cachedAdminAuthRecord.version === 1) writePersistedAdminAuth(hashAdminPasscode(candidate));
+    return true;
   }
   return false;
 }
 
 function loadInitialBridgeState(): MitekBridgeState {
-  const fallback = createInitialMitekBridgeState();
+  const proof = readVerifiedVpnProof();
+  const fallback = createInitialMitekBridgeState(undefined, proof ? new Date(proof.timestamp).toISOString() : null);
   try {
     const raw = readPrivateFile(STATE_FILE, 2 * 1024 * 1024);
     const parsed = JSON.parse(raw) as Partial<MitekBridgeState>;
@@ -221,78 +221,7 @@ function loadInitialBridgeState(): MitekBridgeState {
 let bridgeState: MitekBridgeState = loadInitialBridgeState();
 
 function refreshVerifiedNetworkState(): void {
-  const proof = readVpnProof();
-  const lockdownActive = Boolean(bridgeState.localLockdown?.active);
-  setNetworkPaused(lockdownActive);
-  const hostProofVerified =
-    !lockdownActive &&
-    proof?.hop1 === true &&
-    proof?.hop2 === true &&
-    proof?.firewall === true;
-  const old = bridgeState.doubleVpn ?? createInitialDoubleVpnPolicy();
-  const base = createInitialDoubleVpnPolicy();
-
-  if (lockdownActive) {
-    setManagedDoubleVpnVerified(false);
-    bridgeState = {
-      ...bridgeState,
-      doubleVpn: {
-        ...old,
-        hop1: { ...old.hop1, endpoint: old.hop1.endpoint || base.hop1.endpoint, connected: false },
-        hop2: { ...old.hop2, endpoint: old.hop2.endpoint || base.hop2.endpoint, connected: false },
-        tunnelActive: false,
-        killSwitchEngaged: true,
-      },
-      bridge: {
-        ...bridgeState.bridge,
-        status: 'blocked',
-        throughputMbps: 0,
-      },
-    };
-    return;
-  }
-
-  const hop1Endpoint = old.hop1.endpoint.trim();
-  const hop2Endpoint = old.hop2.endpoint.trim();
-  const policyHealthy =
-    Boolean(old.enforceDoubleVpnOnly) &&
-    old.requestedMode === 'double-vpn' &&
-    old.tunnelActive &&
-    !old.killSwitchEngaged &&
-    old.hop1.connected &&
-    old.hop2.connected &&
-    Boolean(hop1Endpoint) &&
-    Boolean(hop2Endpoint) &&
-    hop1Endpoint.toLowerCase() !== hop2Endpoint.toLowerCase();
-
-  const tunnelHealthy = hostProofVerified || policyHealthy;
-  setManagedDoubleVpnVerified(tunnelHealthy);
-
-  bridgeState = syncSubagentState({
-    ...bridgeState,
-    doubleVpn: {
-      ...old,
-      enforceDoubleVpnOnly: true,
-      hop1: {
-        ...base.hop1,
-        ...old.hop1,
-        endpoint: hop1Endpoint || base.hop1.endpoint,
-        connected: tunnelHealthy,
-      },
-      hop2: {
-        ...base.hop2,
-        ...old.hop2,
-        endpoint: hop2Endpoint || base.hop2.endpoint,
-        connected: tunnelHealthy,
-      },
-      tunnelActive: tunnelHealthy,
-      killSwitchEngaged: !tunnelHealthy,
-      blockReason: tunnelHealthy
-        ? null
-        : old.blockReason || 'Kill Switch: podwójny tunel Double VPN ze statkiem Mitek_1 jest zablokowany.',
-      lastVerifiedAt: proof ? new Date(proof.timestamp).toISOString() : old.lastVerifiedAt,
-    },
-  });
+  bridgeState = enforceRuntimeVpn(bridgeState);
 }
 
 function writeSubagentManifest(): void {
@@ -400,30 +329,14 @@ async function startServer(): Promise<void> {
   const app = express();
   app.set('trust proxy', false);
 
-  const matchesVpnExit = createVpnIngress(
-    process.env.SHADOW_VPN_EXIT_IP,
-    Boolean(process.env.SHADOW_ADMIN_TOKEN?.trim())
-  );
-  const localOnly = !isKernelIsolationActive();
-  const allowVpnPeer = (req: http.IncomingMessage): boolean => {
-    if (!localOnly) return matchesVpnExit(req);
-    if (isDirectLoopbackRequest(req.socket.remoteAddress, req.headers.host, isRequestProxied(req))) {
-      return true;
-    }
-    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
-    return isTrustedPreviewIngressRequest(
-      req.headers.host,
-      req.headers['x-forwarded-host'],
-      originHeader,
-      PORT
-    );
-  };
+  app.enable('case sensitive routing');
+  app.enable('strict routing');
+  app.set('query parser', false);
 
   const securityTracker = createRuntimeSecurityTracker();
 
   app.use((req, res, next) => {
-    if (req.path === '/api/health' && req.method === 'GET') return next();
-    if (allowVpnPeer(req)) return next();
+    if (vpnReady() && ingress.allows(req)) return next();
     securityTracker.metrics.unauthorizedConnectionsBlocked += 1;
     securityTracker.antiEavesdropShield.recordBlockedAttempt(
       'HTTP',
@@ -443,7 +356,7 @@ async function startServer(): Promise<void> {
   canBroadcastToClient = (ws) => {
     const meta = clients.get(ws);
     return Boolean(
-      meta &&
+      meta && vpnReady() &&
         securityTracker.antiEavesdropShield.isSessionAllowedUnderLock(meta.shieldSessionId) &&
         securityTracker.antiEavesdropShield.isSessionLive(meta.shieldSessionId) &&
         meta.shieldKeyEpoch === securityTracker.antiEavesdropShield.getKeyEpoch()
@@ -461,19 +374,7 @@ async function startServer(): Promise<void> {
   };
 
   const isAuthorizedOperatorAdminRequest = (req: express.Request): boolean => {
-    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : '';
-    const secFetchSite =
-      typeof req.headers['sec-fetch-site'] === 'string' ? req.headers['sec-fetch-site'] : '';
-    const trustedCaller = originHeader
-      ? isTrustedLocalWebSocketOrigin(
-          originHeader,
-          req.headers.host,
-          PORT,
-          req.headers['x-forwarded-host']
-        )
-      : !secFetchSite || secFetchSite === 'same-origin' || secFetchSite === 'none';
-    if (!trustedCaller) return false;
-
+    if (!vpnReady() || !ingress.allows(req)) return false;
     const shieldToken =
       typeof req.headers['x-shadow-session'] === 'string' ? req.headers['x-shadow-session'] : undefined;
     const reqUa = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : 'unknown';
@@ -485,17 +386,46 @@ async function startServer(): Promise<void> {
     return securityTracker.antiEavesdropShield.isSessionAllowedUnderLock(verified.session.sessionId);
   };
 
+  // Work queued by a revoked session cannot act on a newer session or undo a lockdown.
+  const canMutate = (req: express.Request, res: express.Response, revision = bridgeState.syncRevision) => {
+    if (res.destroyed || res.writableEnded) return false;
+    if (!isAuthorizedOperatorAdminRequest(req)) {
+      res.status(403).json({ ok: false, authRequired: true });
+      return false;
+    }
+    if (bridgeState.syncRevision !== revision) {
+      res.status(409).json({ ok: false, error: 'Stan uległ zmianie. Ponów polecenie.' });
+      return false;
+    }
+    return true;
+  };
+  let queued = 0;
+  const runOperatorTask = async (
+    req: express.Request, res: express.Response, task: () => Promise<void>
+  ) => {
+    if (queued >= 8) {
+      res.status(429).json({ ok: false, error: 'Kolejka jest pełna.' });
+      return;
+    }
+    queued++;
+    try {
+      await withChatMutationLock(async () => {
+        if (!canMutate(req, res)) return;
+        refreshVerifiedNetworkState();
+        await task();
+      });
+    } catch {
+      if (!res.headersSent) res.status(500).json({ ok: false, error: 'Błąd przetwarzania żądania.' });
+    } finally {
+      queued--;
+    }
+  };
+
   // Global security headers + probe block
   app.use((req, res, next) => {
     const isApi = req.path.startsWith('/api/');
-    const isHttps =
-      req.secure ||
-      (typeof req.headers['x-forwarded-proto'] === 'string' &&
-        req.headers['x-forwarded-proto'].includes('https'));
     applyHardenedSecurityHeaders(res, {
-      isApi,
-      isHttps,
-      isProd: process.env.NODE_ENV === 'production',
+      isApi, isHttps: ingress.preview, isProd, preview: ingress.preview,
     });
     if (isSuspiciousProbePath(req.path)) {
       securityTracker.metrics.intrusionProbesBlocked += 1;
@@ -515,22 +445,13 @@ async function startServer(): Promise<void> {
   app.use('/api', (req, res, next) => {
     securityTracker.metrics.httpRequestsInspected += 1;
     const clientKey = extractClientRateLimitKey(req);
-    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : '';
-    if (
-      originHeader &&
-      !isTrustedLocalWebSocketOrigin(originHeader, req.headers.host, PORT, req.headers['x-forwarded-host'])
-    ) {
+    const originHeader = req.headers.origin || '';
+    const fetchSite = req.headers['sec-fetch-site'];
+    if (fetchSite !== undefined && fetchSite !== 'same-origin' && fetchSite !== 'none') {
       securityTracker.metrics.unauthorizedConnectionsBlocked += 1;
-      securityTracker.antiEavesdropShield.recordBlockedAttempt(
-        'HTTP',
-        'Niezaufany Origin żądania API',
-        originHeader,
-        clientKey,
-      );
-      res.status(403).json({ ok: false, error: 'Niezaufany Origin żądania API.' });
+      res.status(403).json({ ok: false, error: 'Wymagany jest ten sam origin aplikacji.' });
       return;
     }
-
     const pathUrl = req.path;
     const isPublicProbe =
       (pathUrl === '/health' && req.method === 'GET') ||
@@ -541,6 +462,10 @@ async function startServer(): Promise<void> {
       pathUrl === '/security/shield/claim' &&
       req.method === 'POST' &&
       getAdminAuthMode() === 'claim_required';
+    if (isClaimPost && (ingress.remote || !isDirectLoopbackRequest(req, PORT))) {
+      res.status(403).json({ ok: false, error: 'Konfiguracja możliwa tylko lokalnie.' });
+      return;
+    }
 
     if (!isPublicProbe && !isSessionPost && !isClaimPost) {
       const shieldTokenHeader =
@@ -595,7 +520,9 @@ async function startServer(): Promise<void> {
         ? securityTracker.apiSensitiveLimiter
         : securityTracker.apiGeneralLimiter;
     const bucketPrefix = isChatPost ? 'chat' : isSensitive ? 'sens' : 'gen';
-    const decision = limiter.check(`${bucketPrefix}:${clientKey}`);
+    const decision = isSessionPost || isClaimPost
+      ? securityTracker.apiAuthLimiter.check('operator')
+      : limiter.check(`${bucketPrefix}:${clientKey}`);
     if (!decision.allowed) {
       securityTracker.metrics.httpRequestsRateLimited += 1;
       res.setHeader('Retry-After', String(decision.retryAfterSec));
@@ -605,7 +532,8 @@ async function startServer(): Promise<void> {
     next();
   });
 
-  app.use(express.json({ limit: '1mb', inflate: false }));
+  app.use('/api/security/shield', express.json({ limit: '4kb', inflate: false }));
+  app.use('/api', express.json({ limit: '1mb', inflate: false }));
   app.use((req, _res, next) => {
     if (req.body && typeof req.body === 'object') {
       req.body = stripUnsafeObjectKeys(req.body, () => {
@@ -617,7 +545,7 @@ async function startServer(): Promise<void> {
 
   // Health & Auth routes
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, vessel: 'Mitek_1', doubleVpn: bridgeState.doubleVpn.tunnelActive });
+    res.json({ ok: true });
   });
 
   app.get('/api/security/shield/auth-mode', (_req, res) => {
@@ -629,11 +557,6 @@ async function startServer(): Promise<void> {
   });
 
   const SHIELD_SESSION_COOKIE = 'mitek1_shield_session';
-  const isHttpsRequest = (req: express.Request): boolean =>
-    req.secure ||
-    (typeof req.headers['x-forwarded-proto'] === 'string' &&
-      req.headers['x-forwarded-proto'].includes('https'));
-
   const readCookieValue = (req: express.Request, name: string): string | undefined => {
     const raw = req.headers.cookie;
     if (typeof raw !== 'string' || !raw) return undefined;
@@ -651,22 +574,26 @@ async function startServer(): Promise<void> {
     return undefined;
   };
 
-  const setShieldSessionCookie = (req: express.Request, res: express.Response, token: string): void => {
+  const setShieldSessionCookie = (res: express.Response, token: string): void => {
     const attrs = [
       `${SHIELD_SESSION_COOKIE}=${encodeURIComponent(token)}`,
       'Path=/api/security/shield',
       'HttpOnly',
       'Max-Age=14400',
     ];
-    if (isHttpsRequest(req)) {
+    if (ingress.preview) {
       attrs.push('Secure', 'SameSite=None', 'Partitioned');
     } else {
-      attrs.push('SameSite=Lax');
+      attrs.push('SameSite=Strict');
     }
     res.setHeader('Set-Cookie', attrs.join('; '));
   };
 
   app.get('/api/security/shield/restore', (req, res) => {
+    if (req.header('x-shadow-restore') !== '1') {
+      res.status(403).json({ ok: false, authenticated: false });
+      return;
+    }
     const cookieToken = readCookieValue(req, SHIELD_SESSION_COOKIE);
     const reqUa = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : 'unknown';
     const verified = securityTracker.antiEavesdropShield.verifySessionToken(cookieToken, Date.now(), {
@@ -692,7 +619,7 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/security/shield/claim', (req, res) => {
-    if (getAdminAuthMode() !== 'claim_required') {
+    if (ingress.remote || !isDirectLoopbackRequest(req, PORT) || getAdminAuthMode() !== 'claim_required') {
       res.status(409).json({ ok: false, error: 'Hasło operatora jest już skonfigurowane.' });
       return;
     }
@@ -722,7 +649,7 @@ async function startServer(): Promise<void> {
     });
     securityTracker.metrics.channelKeyEpoch = issued.keyEpoch;
     disconnectStaleOperatorSockets();
-    setShieldSessionCookie(req, res, issued.token);
+    setShieldSessionCookie(res, issued.token);
     res.json({
       ok: true,
       sessionId: issued.sessionId,
@@ -763,7 +690,7 @@ async function startServer(): Promise<void> {
     });
     securityTracker.metrics.channelKeyEpoch = issued.keyEpoch;
     disconnectStaleOperatorSockets();
-    setShieldSessionCookie(req, res, issued.token);
+    setShieldSessionCookie(res, issued.token);
     res.json({
       ok: true,
       sessionId: issued.sessionId,
@@ -807,7 +734,7 @@ async function startServer(): Promise<void> {
     securityTracker.metrics.channelKeyEpoch = rotated.keyEpoch;
     disconnectStaleOperatorSockets();
     if (rotated.replacementSession) {
-      setShieldSessionCookie(req, res, rotated.replacementSession.token);
+      setShieldSessionCookie(res, rotated.replacementSession.token);
     }
     return rotated;
   };
@@ -851,6 +778,10 @@ async function startServer(): Promise<void> {
       return;
     }
     const body = req.body && typeof req.body === 'object' ? req.body : {};
+    if (!isValidWebSocketClientFrame({ ...body, type: 'bridge:connect' })) {
+      res.status(400).json({ ok: false, error: 'Nieprawidłowe parametry połączenia.' });
+      return;
+    }
     const result = connectMitekToMitek(bridgeState, {
       channelMode: typeof body.channelMode === 'string' ? (body.channelMode as BridgeChannelMode) : undefined,
       powerPct: typeof body.powerPct === 'number' ? body.powerPct : undefined,
@@ -885,6 +816,12 @@ async function startServer(): Promise<void> {
       return;
     }
     const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const { shieldActive, ...settings } = body;
+    if ((shieldActive !== undefined && typeof shieldActive !== 'boolean') ||
+        !isValidWebSocketClientFrame({ ...settings, type: 'bridge:connect' })) {
+      res.status(400).json({ ok: false, error: 'Nieprawidłowe parametry mostka.' });
+      return;
+    }
     const result = configureMitekBridge(
       bridgeState,
       {
@@ -926,7 +863,16 @@ async function startServer(): Promise<void> {
       res.status(403).json({ ok: false, authRequired: true });
       return;
     }
-    const patch = (req.body && typeof req.body === 'object' ? req.body : {}) as DoubleVpnPatch;
+    if (!isDoubleVpnPatch(req.body)) {
+      res.status(400).json({ ok: false, error: 'Nieprawidłowe ustawienia VPN.' });
+      return;
+    }
+    refreshVerifiedNetworkState();
+    const patch = req.body;
+    if (patch.hop1 || patch.hop2) {
+      res.status(400).json({ ok: false, error: 'Konfiguracją obu tuneli zarządza host.' });
+      return;
+    }
     const result = applyBridgeSecurityVpnPatch(bridgeState, patch, { source: 'ui' });
     if (!result.ok) {
       res.status(400).json({ ok: false, error: result.error, state: bridgeState });
@@ -943,7 +889,11 @@ async function startServer(): Promise<void> {
       res.status(403).json({ ok: false, authRequired: true });
       return;
     }
-    const active = typeof req.body?.active === 'boolean' ? req.body.active : !bridgeState.localLockdown.active;
+    if (typeof req.body?.active !== 'boolean') {
+      res.status(400).json({ ok: false, error: 'Wymagany jest jawny stan Air-Gap.' });
+      return;
+    }
+    const active = req.body.active;
     const result = setBridgeAirGap(bridgeState, active, { source: 'ui' });
     bridgeState = result.state;
     schedulePersist();
@@ -995,20 +945,17 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    await withChatMutationLock(async () => {
-      refreshVerifiedNetworkState();
+    await runOperatorTask(req, res, async () => {
       const projectHost = bridgeState.subagent.projectHost ?? bridgeState.subagent.hostEnvironment ?? 'Statek Mitek_1';
       const projectSnapshot = collectAiStudioProjectSnapshot(WORKSPACE_ROOT, 'Linux_shadow_si_vm', projectHost);
+      const revision = bridgeState.syncRevision;
       try {
         const result = await executeMitek1SubagentCommand(bridgeState, command, {
           channel: 'aistudio_api',
           apiKey: process.env.GEMINI_API_KEY,
           projectSnapshot,
-          onNetworkStateChange: (next) => {
-            bridgeState = next;
-            refreshVerifiedNetworkState();
-          },
         });
+        if (!canMutate(req, res, revision)) return;
         bridgeState = result.state;
         const rotated = result.actions.some((a) => a.action === 'rotate_security_keys')
           ? rotateActiveOperatorChannelKeys(req, res)
@@ -1027,9 +974,10 @@ async function startServer(): Promise<void> {
           ...(rotated?.replacementSession ? { rotatedSession: rotated.replacementSession } : {}),
         });
       } catch (err) {
+        if (!canMutate(req, res, revision)) return;
         res.status(502).json({
           ok: false,
-          error: err instanceof Error ? err.message : 'Błąd wykonania polecenia subagenta A100.',
+          error: classifyNeuralApiError(err).userMessage,
           state: bridgeState,
         });
       }
@@ -1255,13 +1203,12 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    await withChatMutationLock(async () => {
-      refreshVerifiedNetworkState();
+    await runOperatorTask(req, res, async () => {
       const startedAt = Date.now();
       const nowIso = new Date().toISOString();
       const projectHost = bridgeState.subagent.projectHost ?? bridgeState.subagent.hostEnvironment ?? 'Statek Mitek_1';
       const projectSnapshot = collectAiStudioProjectSnapshot(WORKSPACE_ROOT, 'MitekOS_ShadowVM', projectHost);
-      let execRes = executeDeterministicChatBridgeCommand(
+      const execRes = executeDeterministicChatBridgeCommand(
         bridgeState,
         command,
         nowIso,
@@ -1276,29 +1223,17 @@ async function startServer(): Promise<void> {
           !bridgeState.localLockdown?.active &&
           Boolean(bridgeState.doubleVpn?.tunnelActive);
         if (canUseNeural) {
+          const revision = bridgeState.syncRevision;
           try {
             const neural = await generateA100NeuralMissionTurn(bridgeState, command, {
               apiKey,
               nowIso,
               channelLabel: 'Powłoka MitekOS ShadowVM (Linux_shadow_si_vm)',
             });
-            if (neural.intentCommand) {
-              const resolved = executeDeterministicChatBridgeCommand(
-                bridgeState,
-                neural.intentCommand,
-                nowIso,
-                projectSnapshot,
-              );
-              if (resolved.matched) {
-                execRes = resolved;
-                reply = `${resolved.replyText}\n\n${neural.linuxVm}`;
-              } else {
-                reply = neural.linuxVm;
-              }
-            } else {
-              reply = neural.linuxVm;
-            }
+            if (!canMutate(req, res, revision)) return;
+            reply = neuralReply(neural, 'linuxVm');
           } catch (err) {
+            if (!canMutate(req, res, revision)) return;
             const classified = classifyNeuralApiError(err);
             res.status(502).json({
               ok: false,
@@ -1468,8 +1403,7 @@ async function startServer(): Promise<void> {
           : bridgeState.activeChatChannel ?? 'all';
     const reqEngineMode: ChatEngineMode = 'builtin';
 
-    await withChatMutationLock(async () => {
-      refreshVerifiedNetworkState();
+    await runOperatorTask(req, res, async () => {
       const startedAt = Date.now();
       const projectHost = bridgeState.subagent.projectHost ?? bridgeState.subagent.hostEnvironment ?? 'Statek Mitek_1';
       const projectSnapshot = collectAiStudioProjectSnapshot(WORKSPACE_ROOT, 'Linux_shadow_si_vm', projectHost);
@@ -1481,6 +1415,7 @@ async function startServer(): Promise<void> {
       schedulePersist();
       broadcastWs({ type: 'chat:sync', chatMessages: bridgeState.chatMessages, state: bridgeState });
 
+      const revision = bridgeState.syncRevision;
       try {
         const result = await processBridgeChatTurn(bridgeState, text, {
           apiKey: process.env.GEMINI_API_KEY,
@@ -1488,14 +1423,8 @@ async function startServer(): Promise<void> {
           engineMode: reqEngineMode,
           projectSnapshot,
           prePersistedUserMessage: appended.userMessage,
-          onNetworkStateChange: (next) => {
-            bridgeState = {
-              ...next,
-              syncRevision: Math.max(bridgeState.syncRevision, next.syncRevision),
-            };
-            refreshVerifiedNetworkState();
-          },
         });
+        if (!canMutate(req, res, revision)) return;
         const actions = result.replyMessages.flatMap((m) => m.actions ?? []);
         const blocked = actions.some((a) => a.status === 'blocked');
         const errored = actions.some((a) => a.status === 'error');
@@ -1529,11 +1458,12 @@ async function startServer(): Promise<void> {
           ...(rotated?.replacementSession ? { rotatedSession: rotated.replacementSession } : {}),
         });
       } catch (err) {
+        if (!canMutate(req, res, revision)) return;
         schedulePersist();
         broadcastWs({ type: 'chat:sync', chatMessages: bridgeState.chatMessages, state: bridgeState });
         res.status(502).json({
           ok: false,
-          error: err instanceof Error ? err.message : 'Błąd przetwarzania wiadomości czatu A100.',
+          error: classifyNeuralApiError(err).userMessage,
           state: bridgeState,
         });
       }
@@ -1557,7 +1487,6 @@ async function startServer(): Promise<void> {
   });
 
   // Frontend Vite middleware in dev / dist in production (disable stale browser HTML cache)
-  const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
     app.use((req, res, next) => {
       if (!req.path.startsWith('/api/') && !req.path.startsWith('/ws/')) {
@@ -1583,30 +1512,36 @@ async function startServer(): Promise<void> {
     });
   }
 
-  const httpServer = http.createServer({ maxHeaderSize: 16384, requestTimeout: 90_000 }, app);
+  app.use(((err, _req, res, next) => {
+    if (res.headersSent) return next(err);
+    const status = [400, 413, 415].includes(err?.status) ? err.status : 500;
+    if (status === 400) securityTracker.metrics.malformedJsonBlocked += 1;
+    res.status(status).set('Cache-Control', 'no-store').json({
+      ok: false, error: status === 500 ? 'Błąd serwera.' : 'Nieprawidłowe dane żądania.',
+    });
+  }) as express.ErrorRequestHandler);
+
+  const httpServer = http.createServer({
+    maxHeaderSize: 16384, headersTimeout: 15_000, requestTimeout: 45_000,
+  }, app);
   const wss = new WebSocketServer({
     server: httpServer,
     path: '/ws/live-transmission',
-    maxPayload: 64 * 1024,
+    maxPayload: WS_MAX_PAYLOAD_BYTES,
     perMessageDeflate: false,
     handleProtocols: (protocols) => (protocols.has('shadow-session') ? 'shadow-session' : false),
     verifyClient: (info: { origin: string; req: http.IncomingMessage }) => {
       const originStr = String(info.origin || '');
       const rawWsIp = String(info.req.socket.remoteAddress || 'local').replace(/^::ffff:/, '');
       const ipKey = (rawWsIp === '::1' ? '127.0.0.1' : rawWsIp).slice(0, 64);
-      if (!allowVpnPeer(info.req)) {
+      if (!vpnReady() || !ingress.allows(info.req, true)) {
         securityTracker.metrics.unauthorizedConnectionsBlocked += 1;
         securityTracker.antiEavesdropShield.recordBlockedAttempt('WS', 'Połączenie WS spoza Double VPN / zaufanego hosta', originStr, ipKey);
         return false;
       }
       if (clients.size >= 16) return false;
-      if (!isTrustedLocalWebSocketOrigin(info.origin, info.req.headers.host, PORT, info.req.headers['x-forwarded-host'])) {
-        securityTracker.metrics.unauthorizedConnectionsBlocked += 1;
-        securityTracker.antiEavesdropShield.recordBlockedAttempt('WS', 'Niezaufany Origin WebSocket', originStr, ipKey);
-        return false;
-      }
       const protocols = String(info.req.headers['sec-websocket-protocol'] ?? '').split(',').map((p) => p.trim());
-      if (!protocols.includes('shadow-session')) {
+      if (protocols.length !== 2 || !protocols.includes('shadow-session')) {
         securityTracker.metrics.unauthorizedConnectionsBlocked += 1;
         securityTracker.antiEavesdropShield.recordBlockedAttempt('WS', 'Brak wymaganego podprotokołu shadow-session', originStr, ipKey);
         return false;
@@ -1633,6 +1568,7 @@ async function startServer(): Promise<void> {
 
   let operatorSeq = 0;
   wss.on('connection', (ws, req) => {
+    ws.on('error', () => ws.terminate());
     const protocols = String(req.headers['sec-websocket-protocol'] ?? '').split(',').map((p) => p.trim());
     const token = protocols.find((p) => p.startsWith('shadow-token.'))?.slice('shadow-token.'.length);
     const rawConnIp = String(req.socket.remoteAddress || 'local').replace(/^::ffff:/, '');
@@ -1650,9 +1586,19 @@ async function startServer(): Promise<void> {
       shieldSessionId: verified.session.sessionId,
       shieldKeyEpoch: verified.session.keyEpoch,
     });
+    refreshVerifiedNetworkState();
     sendWs(ws, { type: 'sync:init', clientId: `op-${operatorSeq}`, state: bridgeState });
 
-    ws.on('message', (raw) => {
+    ws.on('message', (raw, isBinary) => {
+      if (ws.readyState !== WebSocket.OPEN || !canBroadcastToClient(ws)) {
+        securityTracker.metrics.wsUnauthorizedClosed += 1;
+        ws.close(4403, 'Session expired');
+        return;
+      }
+      if (isBinary) {
+        ws.close(1003, 'Text frames required');
+        return;
+      }
       securityTracker.metrics.wsFramesInspected += 1;
       if (!securityTracker.wsGuard.checkSocket(ws).allowed) {
         securityTracker.metrics.wsFramesRateLimited += 1;
@@ -1717,6 +1663,7 @@ async function startServer(): Promise<void> {
 
   setInterval(() => {
     refreshVerifiedNetworkState();
+    disconnectStaleOperatorSockets();
   }, 5000).unref();
 
   setInterval(() => {
@@ -1731,8 +1678,10 @@ async function startServer(): Promise<void> {
     }
   }, 30_000).unref();
 
-  httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`[mitek1-bridge] Statek Mitek_1 <-> Statek Mitek_1 listening on 0.0.0.0:${PORT}`);
+  httpServer.maxConnections = 128;
+  httpServer.maxRequestsPerSocket = 500;
+  httpServer.listen(PORT, ingress.bind, () => {
+    console.log(`[mitek1-bridge] Statek Mitek_1 <-> Statek Mitek_1 listening on ${ingress.bind}:${PORT}`);
   });
 }
 

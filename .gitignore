@@ -7,3 +7,13 @@ coverage/
 .env*
 !.env.example
 data/
+mitek_1/*-connection.json
+**/shadow-admin-auth.json
+**/mitek-bridge-state.json
+*.pem
+*.p12
+*.pfx
+*.key
+wg*.conf
+public/**/Screenshot_*
+public/**/Screenshot-*

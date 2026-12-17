@@ -19,7 +19,8 @@ export interface DoubleVpnPolicyState {
   killSwitchEngaged: boolean;
   blockReason: string | null;
   blockedAttemptsCount: number;
-  lastVerifiedAt: string;
+  lastVerifiedAt: string | null;
+  operatorBlocked: boolean;
 }
 
 export interface DoubleVpnPatch {

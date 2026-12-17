@@ -145,7 +145,9 @@ describe('MitekOS ShadowVM Operating System, unblocked A100 chat & anti-eavesdro
     const convEavesdrop = await processBridgeChatTurn(state, 'Kto może nas podsłuchiwać?', {
       channel: 'linux_shadow_si_vm',
     });
-    assert.match(convEavesdrop.replyMessage.content, /MAX_ZERO_WIRETAP|nikt zewnętrzny/i);
+    assert.match(convEavesdrop.replyMessage.content, /nie wyklucza podsłuchu/i);
+    assert.match(convEavesdrop.replyMessage.content, /zablokowany/i);
+    assert.match(audit.replyMessage.content, /Kill Switch/);
 
     const convHost = await processBridgeChatTurn(state, 'Gdzie jest hostowany cały projekt?', {
       channel: 'mitek_1',

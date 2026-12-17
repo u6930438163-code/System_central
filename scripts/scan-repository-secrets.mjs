@@ -24,6 +24,8 @@ try {
   tracked = collectWorkspaceFiles('.');
 }
 const checks = [
+  ['configured secret', /^[ \t]*(?:export\s+)?(?:SHADOW_ADMIN_TOKEN|VAULT_MASTER_KEY|GEMINI_API_KEY|GITHUB_WEBHOOK_SECRET|GITHUB_TOKEN|OPENAI_API_KEY)[ \t]*=[ \t]*["']?[^\s#"'$]{8,}/m],
+  ['WireGuard secret', /^[ \t]*(?:PrivateKey|PresharedKey)[ \t]*=[ \t]*[A-Za-z0-9+/]{43}=/m],
   ['private key', /-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----/],
   ['GitHub token', /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b|\bgithub_pat_[A-Za-z0-9_]{40,}\b/],
   ['Google key', /\bAIza[0-9A-Za-z_-]{35}\b/],
@@ -34,6 +36,9 @@ const checks = [
 const findings = [];
 let checked = 0;
 for (const file of tracked) {
+  if (/(?:^|\/)(?:shadow-admin-auth\.json|mitek-bridge-state\.json|wg[^/]*\.conf)$|^public\/(?:.*\/)?Screenshot[_-]/i.test(file)) {
+    findings.push({ file, kind: 'private runtime file or screenshot' }); continue;
+  }
   const stat = fs.lstatSync(file);
   if (!stat.isFile() || stat.nlink !== 1) continue;
   if (/(?:^|\/)(?:\.env(?:\..*)?|id_(?:rsa|ed25519)|[^/]+\.(?:pem|key|p12|pfx))$/i.test(file) && file !== '.env.example') {
