@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createInitialMitekBridgeState } from './mitekBridgeEngine.ts';
 import { transferSolarDefenseUnit } from './solarDefenseEngine.ts';
 import {
+  A100_NEURAL_MODEL,
   buildLiveA100ContextSummary,
   classifyNeuralApiError,
   parseA100NeuralJson,
@@ -188,4 +189,48 @@ test('model commands remain suggestions during chat and subagent requests', asyn
   assert.deepEqual(agent.actions, []);
   const direct = await processBridgeChatTurn(state, 'Włącz Air-Gap', { apiKey });
   assert.equal(direct.state.localLockdown.active, true);
+});
+
+test('free chat in Wszyscy uses A100 and persists separate replies from both participants', async t => {
+  const { GoogleGenAI } = await import('@google/genai');
+  const { connectedBridgeFixture } = await import('./testFixtures.ts');
+  const descriptor = Object.getOwnPropertyDescriptor(GoogleGenAI.prototype, 'interactions')!;
+  const requests: { model: string; system_instruction: string; input: string }[] = [];
+  Object.defineProperty(GoogleGenAI.prototype, 'interactions', {
+    configurable: true,
+    get: () => ({
+      create: async (request: (typeof requests)[number]) => {
+        requests.push(request);
+        return {
+          output_text: JSON.stringify({
+            intentCommand: '',
+            mitek1: 'Statek Mitek_1: miło Cię słyszeć, Mateusz.',
+            linuxVm: 'Linux_Shadow_SI_VM: jestem tutaj i chętnie porozmawiam.',
+          }),
+        };
+      },
+    }),
+  });
+  t.after(() => {
+    Object.defineProperty(GoogleGenAI.prototype, 'interactions', descriptor);
+  });
+
+  const prompt = 'Co ciekawego możemy dziś wspólnie omówić?';
+  const turn = await processBridgeChatTurn(connectedBridgeFixture(), prompt, {
+    apiKey: 'inert-a100-all-test-key',
+    channel: 'all',
+  });
+
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].model, A100_NEURAL_MODEL);
+  assert.match(requests[0].system_instruction, /kanał: Wszyscy/i);
+  assert.match(requests[0].input, new RegExp(prompt.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.equal(turn.replyMessages.length, 2);
+  assert.equal(turn.replyMessages[0].participantId, 'mitek_1');
+  assert.equal(turn.replyMessages[1].participantId, 'linux_shadow_si_vm');
+  assert.match(turn.replyMessages[0].content, /Statek Mitek_1/);
+  assert.match(turn.replyMessages[1].content, /Linux_Shadow_SI_VM/);
+  assert.ok(turn.state.chatMessages.some((message) => message.id === turn.userMessage.id));
+  assert.ok(turn.state.chatMessages.some((message) => message.id === turn.replyMessages[0].id));
+  assert.ok(turn.state.chatMessages.some((message) => message.id === turn.replyMessages[1].id));
 });
